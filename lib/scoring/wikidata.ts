@@ -1,0 +1,329 @@
+/**
+ * Wikidata integration for award signals + supplementary metadata.
+ *
+ * Queries the Wikidata SPARQL endpoint via the public REST API to fetch:
+ *   - Awards (Grammy, BRIT, BET, etc.) → quality_signals(signal_type=award)
+ *   - Genre annotations if available
+ *
+ * Rate limit: polite 1 req/s (shared with MB limiter not applicable here,
+ * but Wikidata's own limits are generous for SPARQL).
+ *
+ * Uses the HTTP cache for 7-day TTL like MB/Discogs.
+ */
+
+import { createServerClient } from "@/lib/supabase/server";
+
+// ── Constants ───────────────────────────────────────────────
+
+const WD_SPARQL = "https://query.wikidata.org/sparql";
+const WD_USER_AGENT = "MusicBridgeGraph/0.1.0 (music-bridge-graph; scoring)";
+const CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+
+// ── Types ───────────────────────────────────────────────────
+
+export interface WikidataAward {
+  awardLabel: string;
+  awardId: string;       // Q-id of the award
+  date?: string;
+  categoryLabel?: string;
+}
+
+export interface WikidataArtistInfo {
+  wikidataId: string;
+  awards: WikidataAward[];
+  genres: string[];
+  awardCount: number;
+}
+
+// ── Cache helpers ───────────────────────────────────────────
+
+async function cacheGet(url: string): Promise<unknown | null> {
+  const sb = createServerClient();
+  const { data } = (await sb
+    .from("http_cache")
+    .select("response, fetched_at")
+    .eq("url", url)
+    .maybeSingle()) as { data: { response: unknown; fetched_at: string } | null };
+
+  if (!data) return null;
+  const age = Date.now() - new Date(data.fetched_at).getTime();
+  if (age > CACHE_TTL_MS) return null;
+  return data.response;
+}
+
+async function cacheSet(url: string, response: unknown): Promise<void> {
+  const sb = createServerClient();
+  await (sb.from("http_cache") as ReturnType<typeof sb.from>).upsert(
+    { url, response: response as Record<string, unknown>, fetched_at: new Date().toISOString() } as never,
+    { onConflict: "url" },
+  );
+}
+
+// ── Wikidata lookup ─────────────────────────────────────────
+
+/**
+ * Resolve a MusicBrainz MBID to a Wikidata Q-ID.
+ * MusicBrainz stores Wikidata IDs in artist URLs, but we can also query
+ * Wikidata directly via P434 (MusicBrainz artist ID).
+ */
+export async function resolveWikidataId(mbid: string): Promise<string | null> {
+  const cacheKey = `wikidata:resolve:${mbid}`;
+  const cached = await cacheGet(cacheKey);
+  if (cached) return (cached as { qid: string | null }).qid;
+
+  const query = `
+    SELECT ?item WHERE {
+      ?item wdt:P434 "${mbid}" .
+    } LIMIT 1
+  `.trim();
+
+  try {
+    const url = `${WD_SPARQL}?query=${encodeURIComponent(query)}&format=json`;
+    const res = await fetch(url, {
+      headers: {
+        "User-Agent": WD_USER_AGENT,
+        Accept: "application/sparql-results+json",
+      },
+    });
+
+    if (!res.ok) {
+      console.warn(`[wikidata] SPARQL error ${res.status} resolving ${mbid}`);
+      return null;
+    }
+
+    const data = await res.json();
+    const bindings = data?.results?.bindings;
+    if (!bindings || bindings.length === 0) {
+      await cacheSet(cacheKey, { qid: null });
+      return null;
+    }
+
+    const itemUri: string = bindings[0].item.value;
+    const qid = itemUri.split("/").pop() ?? null;
+    await cacheSet(cacheKey, { qid });
+    return qid;
+  } catch (err) {
+    console.warn(`[wikidata] resolve failed for ${mbid}:`, err);
+    return null;
+  }
+}
+
+/**
+ * Fetch awards and genres for a Wikidata entity.
+ *
+ * Awards: P166 (award received)
+ * Genres: P136 (genre)
+ */
+export async function fetchWikidataArtistInfo(
+  wikidataId: string,
+): Promise<WikidataArtistInfo> {
+  const cacheKey = `wikidata:info:${wikidataId}`;
+  const cached = await cacheGet(cacheKey);
+  if (cached) return cached as WikidataArtistInfo;
+
+  // SPARQL: fetch awards + genres in a single query via UNION
+  const query = `
+    SELECT ?awardLabel ?award ?awardDate ?categoryLabel ?genreLabel WHERE {
+      {
+        wd:${wikidataId} wdt:P166 ?award .
+        OPTIONAL { wd:${wikidataId} p:P166 ?stmt . ?stmt ps:P166 ?award ; pq:P585 ?awardDate . }
+        OPTIONAL { wd:${wikidataId} p:P166 ?stmt2 . ?stmt2 ps:P166 ?award ; pq:P1686 ?category . }
+      } UNION {
+        wd:${wikidataId} wdt:P136 ?genre .
+        BIND(?genre AS ?genreResult)
+      }
+      SERVICE wikibase:label { bd:serviceParam wikibase:language "en" . }
+    }
+    LIMIT 200
+  `.trim();
+
+  try {
+    const url = `${WD_SPARQL}?query=${encodeURIComponent(query)}&format=json`;
+    const res = await fetch(url, {
+      headers: {
+        "User-Agent": WD_USER_AGENT,
+        Accept: "application/sparql-results+json",
+      },
+    });
+
+    if (!res.ok) {
+      console.warn(`[wikidata] SPARQL error ${res.status} for ${wikidataId}`);
+      const empty: WikidataArtistInfo = { wikidataId, awards: [], genres: [], awardCount: 0 };
+      await cacheSet(cacheKey, empty);
+      return empty;
+    }
+
+    const data = await res.json();
+    const bindings = data?.results?.bindings ?? [];
+
+    const awards: WikidataAward[] = [];
+    const genres = new Set<string>();
+    const seenAwards = new Set<string>();
+
+    for (const b of bindings) {
+      // Award entry
+      if (b.award?.value) {
+        const awardUri: string = b.award.value;
+        const awardId = awardUri.split("/").pop() ?? "";
+        if (!seenAwards.has(awardId)) {
+          seenAwards.add(awardId);
+          awards.push({
+            awardLabel: b.awardLabel?.value ?? awardId,
+            awardId,
+            date: b.awardDate?.value?.slice(0, 10),
+            categoryLabel: b.categoryLabel?.value,
+          });
+        }
+      }
+      // Genre entry
+      if (b.genreLabel?.value) {
+        genres.add(b.genreLabel.value);
+      }
+    }
+
+    const result: WikidataArtistInfo = {
+      wikidataId,
+      awards,
+      genres: [...genres],
+      awardCount: awards.length,
+    };
+
+    await cacheSet(cacheKey, result);
+    return result;
+  } catch (err) {
+    console.warn(`[wikidata] fetch failed for ${wikidataId}:`, err);
+    const empty: WikidataArtistInfo = { wikidataId, awards: [], genres: [], awardCount: 0 };
+    await cacheSet(cacheKey, empty);
+    return empty;
+  }
+}
+
+// ── Store awards as quality_signals ─────────────────────────
+
+/**
+ * Persist Wikidata awards into quality_signals table.
+ * Returns number of signals stored.
+ */
+export async function storeAwardSignals(
+  entityId: string,
+  info: WikidataArtistInfo,
+): Promise<number> {
+  if (info.awards.length === 0) return 0;
+
+  const sb = createServerClient();
+  let stored = 0;
+
+  for (const award of info.awards) {
+    // Score major awards higher
+    const value = scoreAward(award.awardLabel);
+
+    // Check for existing signal
+    const { data: existing } = await sb
+      .from("quality_signals")
+      .select("id")
+      .eq("entity_id", entityId)
+      .eq("signal_type", "award")
+      .eq("source", "wikidata")
+      .filter("details->>award_id", "eq", award.awardId)
+      .maybeSingle();
+
+    if (existing) continue;
+
+    const { error } = await sb.from("quality_signals").insert({
+      entity_id: entityId,
+      signal_type: "award",
+      value,
+      source: "wikidata",
+      details: {
+        award_id: award.awardId,
+        award_label: award.awardLabel,
+        category: award.categoryLabel ?? null,
+        date: award.date ?? null,
+        wikidata_id: info.wikidataId,
+      },
+    } as never);
+
+    if (!error) stored++;
+  }
+
+  return stored;
+}
+
+// ── Award scoring heuristic ─────────────────────────────────
+
+/**
+ * Assign a quality value (0-1) based on the award name.
+ * Major international awards score highest.
+ */
+function scoreAward(label: string): number {
+  const l = label.toLowerCase();
+
+  // Top-tier (0.9-1.0)
+  if (l.includes("grammy") && !l.includes("latin grammy")) return 1.0;
+  if (l.includes("pulitzer")) return 1.0;
+  if (l.includes("academy award") || l.includes("oscar")) return 0.95;
+
+  // High-tier (0.7-0.9)
+  if (l.includes("brit award")) return 0.85;
+  if (l.includes("latin grammy")) return 0.85;
+  if (l.includes("bet award")) return 0.8;
+  if (l.includes("mtv")) return 0.75;
+  if (l.includes("billboard")) return 0.75;
+  if (l.includes("american music award")) return 0.75;
+  if (l.includes("mercury prize")) return 0.85;
+  if (l.includes("juno")) return 0.7;
+  if (l.includes("aria")) return 0.7;
+
+  // Mid-tier (0.4-0.7)
+  if (l.includes("award") || l.includes("prize")) return 0.5;
+  if (l.includes("nomination")) return 0.3;
+  if (l.includes("hall of fame")) return 0.9;
+  if (l.includes("honor")) return 0.4;
+
+  return 0.4; // Unknown award — still counts for something
+}
+
+/**
+ * Full pipeline: resolve MB → Wikidata, fetch awards, store signals.
+ * Returns the WikidataArtistInfo or null if no Wikidata match.
+ */
+export async function fetchAndStoreWikidataSignals(
+  entityId: string,
+  mbid: string,
+): Promise<WikidataArtistInfo | null> {
+  // 1. Resolve MBID → Wikidata Q-ID
+  const qid = await resolveWikidataId(mbid);
+  if (!qid) {
+    console.log(`[wikidata] No Wikidata match for MBID ${mbid}`);
+    return null;
+  }
+
+  // 2. Update entity's external_ids with Wikidata
+  const sb = createServerClient();
+  const { data: entity } = (await sb
+    .from("entities")
+    .select("external_ids")
+    .eq("id", entityId)
+    .single()) as { data: { external_ids: Record<string, unknown> } | null };
+
+  if (entity && !entity.external_ids.wikidata) {
+    await sb
+      .from("entities")
+      .update({
+        external_ids: { ...entity.external_ids, wikidata: qid },
+      } as never)
+      .eq("id", entityId);
+  }
+
+  // 3. Fetch artist info from Wikidata
+  const info = await fetchWikidataArtistInfo(qid);
+  console.log(
+    `[wikidata] ${qid}: ${info.awardCount} awards, ${info.genres.length} genres`,
+  );
+
+  // 4. Store award signals
+  const stored = await storeAwardSignals(entityId, info);
+  console.log(`[wikidata] Stored ${stored} new award signals for entity ${entityId}`);
+
+  return info;
+}
