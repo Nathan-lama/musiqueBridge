@@ -39,13 +39,15 @@ const ROLE_IMPACT: Record<string, number> = {
 // ── Types ───────────────────────────────────────────────────
 
 export interface InfluenceBreakdown {
-  pagerank: number;          // 0-1 normalized
+  pagerank: number;          // 0-1 normalized (Brin & Page 1998)
+  betweenness: number;       // 0-1 normalized betweenness centrality (Freeman 1977, Brandes 2001)
   collaborationDiversity: number;
   longevity: number;
   roleImpact: number;
   indirectImpact: number;
   raw: {
     pagerankRaw: number;
+    betweennessRaw: number;
     distinctCountries: number;
     distinctEntityTypes: number;
     distinctDecades: number;
@@ -171,6 +173,162 @@ function normalizeMap(m: Map<string, number>): Map<string, number> {
   return result;
 }
 
+/**
+ * Normalize a Map using percentile rank instead of max normalization.
+ *
+ * Percentile rank = (number of values below x) / (N - 1)
+ * This guarantees a uniform distribution from 0 to 1, preventing the
+ * "everyone at 1.0" problem that max-normalization creates when
+ * multiple nodes have similar high values.
+ *
+ * The top scorer gets 1.0, the bottom gets 0.0, and everyone else
+ * gets their position in the ranking.
+ */
+function percentileNormalize(m: Map<string, number>): Map<string, number> {
+  const entries = [...m.entries()];
+  if (entries.length <= 1) {
+    const result = new Map<string, number>();
+    for (const [k] of entries) result.set(k, entries.length === 1 ? 0.5 : 0);
+    return result;
+  }
+
+  // Sort by value ascending
+  entries.sort((a, b) => a[1] - b[1]);
+  const n = entries.length;
+  const result = new Map<string, number>();
+
+  // Handle ties: nodes with the same value get the same percentile
+  let i = 0;
+  while (i < n) {
+    // Find the run of equal values
+    let j = i;
+    while (j < n && entries[j][1] === entries[i][1]) j++;
+    // Average percentile for the group
+    const avgRank = (i + j - 1) / 2;
+    const percentile = avgRank / (n - 1);
+    for (let k = i; k < j; k++) {
+      result.set(entries[k][0], Math.round(percentile * 1000) / 1000);
+    }
+    i = j;
+  }
+
+  return result;
+}
+
+// ── Betweenness centrality (Brandes 2001) ───────────────────
+
+/**
+ * Compute betweenness centrality for all nodes using Brandes' algorithm.
+ *
+ * Betweenness centrality g(v) = Σ_{s≠v≠t} σ_st(v) / σ_st
+ * where σ_st is the number of shortest paths from s to t, and
+ * σ_st(v) is the number that pass through v.
+ *
+ * This directly measures "bridge" nodes — entities that connect
+ * otherwise-separate communities. O(V·E) for unweighted graphs.
+ *
+ * References:
+ *   - Freeman, L.C. (1977). "A set of measures of centrality based on betweenness"
+ *   - Brandes, U. (2001). "A faster algorithm for betweenness centrality"
+ *   - Burt, R. (2009). "Structural holes" — bridging positions reflect power
+ *
+ * Normalization: Freeman (1977) normalization for undirected graphs:
+ *   CB_norm(v) = CB(v) / [(N-1)(N-2)/2]
+ *
+ * Returns raw (unnormalized) and normalized values.
+ */
+function computeBetweennessCentrality(
+  nodes: string[],
+  edges: GraphEdge[],
+): { raw: Map<string, number>; normalized: Map<string, number> } {
+  const n = nodes.length;
+  const empty = new Map<string, number>(nodes.map((id) => [id, 0]));
+  if (n <= 2) return { raw: new Map(empty), normalized: new Map(empty) };
+
+  // Build adjacency list (undirected)
+  const adj = new Map<string, string[]>();
+  for (const id of nodes) adj.set(id, []);
+  for (const e of edges) {
+    adj.get(e.source)?.push(e.target);
+    adj.get(e.target)?.push(e.source);
+  }
+
+  // Accumulator for betweenness
+  const cb = new Map<string, number>();
+  for (const id of nodes) cb.set(id, 0);
+
+  // Brandes: for each source node, compute single-source shortest paths via BFS,
+  // then back-propagate pair dependencies.
+  for (const s of nodes) {
+    const stack: string[] = [];
+    const pred = new Map<string, string[]>();
+    for (const id of nodes) pred.set(id, []);
+
+    // σ(s, t) = number of shortest paths from s to t
+    const sigma = new Map<string, number>();
+    for (const id of nodes) sigma.set(id, 0);
+    sigma.set(s, 1);
+
+    // d(s, t) = distance from s to t (-1 = not visited)
+    const dist = new Map<string, number>();
+    for (const id of nodes) dist.set(id, -1);
+    dist.set(s, 0);
+
+    // BFS
+    const queue: string[] = [s];
+    let head = 0; // use index instead of shift() for O(1)
+
+    while (head < queue.length) {
+      const v = queue[head++];
+      stack.push(v);
+
+      for (const w of adj.get(v) ?? []) {
+        // w found for the first time?
+        if (dist.get(w)! < 0) {
+          queue.push(w);
+          dist.set(w, dist.get(v)! + 1);
+        }
+        // shortest path to w via v?
+        if (dist.get(w) === dist.get(v)! + 1) {
+          sigma.set(w, sigma.get(w)! + sigma.get(v)!);
+          pred.get(w)!.push(v);
+        }
+      }
+    }
+
+    // Back-propagation of pair dependencies δ(s, ·)
+    const delta = new Map<string, number>();
+    for (const id of nodes) delta.set(id, 0);
+
+    while (stack.length > 0) {
+      const w = stack.pop()!;
+      for (const v of pred.get(w)!) {
+        const d = (sigma.get(v)! / sigma.get(w)!) * (1 + delta.get(w)!);
+        delta.set(v, delta.get(v)! + d);
+      }
+      if (w !== s) {
+        cb.set(w, cb.get(w)! + delta.get(w)!);
+      }
+    }
+  }
+
+  // For undirected graphs, each pair (s,t) is traversed from both ends,
+  // so raw values are double-counted. Divide by 2.
+  const rawBC = new Map<string, number>();
+  for (const [id, val] of cb) {
+    rawBC.set(id, val / 2);
+  }
+
+  // Freeman normalization for undirected: (N-1)(N-2)/2
+  const normFactor = ((n - 1) * (n - 2)) / 2;
+  const normalizedBC = new Map<string, number>();
+  for (const [id, val] of rawBC) {
+    normalizedBC.set(id, normFactor > 0 ? val / normFactor : 0);
+  }
+
+  return { raw: rawBC, normalized: normalizedBC };
+}
+
 // ── Collaboration diversity ─────────────────────────────────
 
 interface DiversityInfo {
@@ -210,10 +368,11 @@ function computeCollaborationDiversity(
     }
   }
 
-  // Score: log-scaled combination
-  const countryScore = Math.min(countries.size / 8, 1.0);   // 8+ countries = max
-  const typeScore = Math.min(types.size / 4, 1.0);          // 4+ types = max
-  const decadeScore = Math.min(decades.size / 4, 1.0);      // 4+ decades = max
+  // Score: log-scaled combination with higher ceilings for discrimination
+  // Use log(1+x)/log(1+cap) for diminishing returns
+  const countryScore = Math.log(1 + countries.size) / Math.log(1 + 20);    // 20+ countries = ~1.0
+  const typeScore = Math.min(types.size / 5, 1.0);                          // 5+ types = max
+  const decadeScore = Math.log(1 + decades.size) / Math.log(1 + 6);        // 6+ decades = ~1.0
 
   return {
     distinctCountries: countries.size,
@@ -250,10 +409,10 @@ function computeLongevity(
   const maxYear = Math.max(...years);
   const span = maxYear - minYear;
 
-  // Score: 30+ years = legendary longevity
+  // Score: 40+ years = legendary longevity, using sqrt for spread
   return {
     spanYears: span,
-    score: Math.min(span / 30, 1.0),
+    score: Math.min(Math.sqrt(span) / Math.sqrt(40), 1.0),  // sqrt(40)=6.32; sqrt(20)=4.47→0.71
   };
 }
 
@@ -290,9 +449,10 @@ async function computeRoleImpact(entityId: string): Promise<RoleImpactInfo> {
 
   const avgImpact = impactSum / credits.length;
 
-  // Score: blend of average impact and volume of high-impact credits
-  const volumeBonus = Math.min(highImpactCount / 30, 1.0);
-  const score = avgImpact * 0.6 + volumeBonus * 0.4;
+  // Score: blend of average impact and volume with diminishing returns
+  // sqrt scaling: 100 high-impact credits → 0.63, avoids early saturation
+  const volumeBonus = Math.min(Math.sqrt(highImpactCount) / 10, 1.0); // sqrt(100)/10 = 1.0
+  const score = avgImpact * 0.65 + volumeBonus * 0.35;
 
   return {
     totalCredits: credits.length,
@@ -331,7 +491,7 @@ async function computeIndirectImpact(
 
   return {
     neighbourAvgQuality: Math.round(avg * 100) / 100,
-    score: Math.min(avg * 1.2, 1.0), // slight amplification
+    score: Math.min(avg, 1.0), // no amplification — raw average is the signal
   };
 }
 
@@ -397,11 +557,21 @@ export async function computeInfluenceScores(
     });
   }
 
-  // 3. PageRank
+  // 3. PageRank (Brin & Page 1998)
   const rawPageRank = computePageRank(nodeIds, edges);
-  const normalizedPR = normalizeMap(rawPageRank);
+  const normalizedPR = percentileNormalize(rawPageRank);
 
-  // 4. Compute per-entity metrics
+  // 4. Betweenness centrality (Freeman 1977, Brandes 2001)
+  //    Measures how often a node lies on shortest paths between all other pairs.
+  //    Directly quantifies "bridge" / "connector" role in the network.
+  const { raw: rawBetweenness, normalized: normalizedBetweenness } =
+    computeBetweennessCentrality(nodeIds, edges);
+  // Percentile-normalize for influence component (rank-based spread)
+  const maxNormBetweenness = percentileNormalize(
+    new Map([...normalizedBetweenness]),
+  );
+
+  // 5. Compute per-entity metrics
   const targetIds = entityIds ?? nodeIds;
   const results = new Map<string, InfluenceBreakdown>();
 
@@ -410,6 +580,7 @@ export async function computeInfluenceScores(
     if (!node) continue;
 
     const pr = normalizedPR.get(eid) ?? 0;
+    const bc = maxNormBetweenness.get(eid) ?? 0;
     const diversity = computeCollaborationDiversity(eid, edges, nodeMap);
     const longevity = computeLongevity(node, edges);
     const roleImpact = await computeRoleImpact(eid);
@@ -417,12 +588,14 @@ export async function computeInfluenceScores(
 
     results.set(eid, {
       pagerank: Math.round(pr * 1000) / 1000,
+      betweenness: Math.round(bc * 1000) / 1000,
       collaborationDiversity: Math.round(diversity.score * 1000) / 1000,
       longevity: Math.round(longevity.score * 1000) / 1000,
       roleImpact: Math.round(roleImpact.score * 1000) / 1000,
       indirectImpact: Math.round(indirect.score * 1000) / 1000,
       raw: {
         pagerankRaw: Math.round((rawPageRank.get(eid) ?? 0) * 10000) / 10000,
+        betweennessRaw: Math.round((rawBetweenness.get(eid) ?? 0) * 10000) / 10000,
         distinctCountries: diversity.distinctCountries,
         distinctEntityTypes: diversity.distinctEntityTypes,
         distinctDecades: diversity.distinctDecades,
@@ -439,14 +612,31 @@ export async function computeInfluenceScores(
 
 /**
  * Compute a single influence score from its breakdown.
- * Weights sub-components evenly with slight PageRank emphasis.
+ *
+ * Sub-component weights (scientific justification):
+ *   - PageRank (0.20): Reduced from 0.30 because on undirected graphs
+ *     it approximates degree centrality (Grolmusz 2015), lowering
+ *     its discriminative power. Still valuable as a popularity proxy.
+ *   - Betweenness (0.15): Freeman (1977) bridge measurement — directly
+ *     relevant to "Music Bridge Graph" concept.
+ *   - Collaboration diversity (0.15): Shannon-inspired diversity of
+ *     collaborator types, countries, decades.
+ *   - Role impact (0.20): Weighted by creative role significance
+ *     (producer > featuring).
+ *   - Longevity (0.15): Career span, capped at 30 years.
+ *   - Indirect impact (0.15): Neighbour quality propagation.
+ *
+ * References:
+ *   Brin & Page (1998), Freeman (1977), Grolmusz (2015),
+ *   Shannon (1948), Newman (2001)
  */
 export function influenceFromBreakdown(b: InfluenceBreakdown): number {
   const score =
-    b.pagerank * 0.30 +
+    b.pagerank * 0.20 +
+    b.betweenness * 0.15 +
     b.collaborationDiversity * 0.15 +
+    b.roleImpact * 0.20 +
     b.longevity * 0.15 +
-    b.roleImpact * 0.25 +
     b.indirectImpact * 0.15;
 
   return Math.round(Math.min(score, 1.0) * 1000) / 1000;

@@ -204,6 +204,101 @@ export default function GraphPage() {
     setFilters((prev) => ({ ...prev }));
   }, []);
 
+  // ── Refresh & Purge ───────────────────────────────────────
+
+  const [refreshing, setRefreshing] = useState(false);
+  const [scoring, setScoring] = useState(false);
+  const [purging, setPurging] = useState(false);
+  const [confirmPurge, setConfirmPurge] = useState(false);
+  const [actionMessage, setActionMessage] = useState<{
+    text: string;
+    type: "success" | "error";
+  } | null>(null);
+
+  /** Force-refresh the graph data from the DB */
+  const handleRefresh = useCallback(() => {
+    setRefreshing(true);
+    setActionMessage(null);
+    // Trigger a re-fetch by updating the filter reference
+    setFilters((prev) => ({ ...prev }));
+    // The loading state will clear via the useEffect, but we also set a small timer
+    // to guarantee the spinner shows
+    setTimeout(() => setRefreshing(false), 600);
+  }, []);
+
+  /** Recalculate all scores (2-pass, Wikidata + PageRank + betweenness) */
+  const handleRescore = useCallback(async () => {
+    setScoring(true);
+    setActionMessage(null);
+    try {
+      const res = await fetch("/api/score", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({}),
+      });
+      const data = await res.json();
+      if (data.ok) {
+        setActionMessage({
+          text: `${data.scored} entités re-scorées en ${Math.round(data.durationMs / 1000)}s`,
+          type: "success",
+        });
+        // Refresh graph to show new scores
+        setFilters((prev) => ({ ...prev }));
+      } else {
+        setActionMessage({
+          text: `Erreur scoring : ${data.error ?? "échec"}`,
+          type: "error",
+        });
+      }
+    } catch {
+      setActionMessage({ text: "Erreur réseau", type: "error" });
+    } finally {
+      setScoring(false);
+    }
+  }, []);
+
+  /** Purge all data from the database */
+  const handlePurge = useCallback(async () => {
+    setPurging(true);
+    setActionMessage(null);
+    try {
+      const res = await fetch("/api/purge", {
+        method: "DELETE",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ keepCache: false }),
+      });
+      const data = await res.json();
+      if (data.ok) {
+        setActionMessage({
+          text: `Supprimé : ${data.totalDeleted} lignes`,
+          type: "success",
+        });
+        // Refresh graph to show empty state
+        setFilters((prev) => ({ ...prev }));
+        setSelectedNode(null);
+        setSelectedEdge(null);
+        setSelectedWorkId(null);
+      } else {
+        // Show which tables failed
+        const failedTables = data.tables
+          ? Object.entries(data.tables as Record<string, { ok: boolean; error?: string }>)
+              .filter(([, v]) => !v.ok)
+              .map(([t, v]) => `${t}: ${v.error ?? "?"}`)
+              .join(", ")
+          : "";
+        setActionMessage({
+          text: `Erreur : ${failedTables || data.error || "suppression échouée"}`,
+          type: "error",
+        });
+      }
+    } catch {
+      setActionMessage({ text: "Erreur réseau", type: "error" });
+    } finally {
+      setPurging(false);
+      setConfirmPurge(false);
+    }
+  }, []);
+
   const closePanel = useCallback(() => {
     setSelectedNode(null);
     setSelectedEdge(null);
@@ -273,6 +368,74 @@ export default function GraphPage() {
 
           {/* Legend */}
           <div className="mt-auto pt-4">
+            {/* ── Actions ─────────────────────────────────── */}
+            <div className="mb-4 flex flex-col gap-2">
+              <button
+                type="button"
+                onClick={handleRefresh}
+                disabled={refreshing}
+                className="flex items-center justify-center gap-2 rounded-lg border border-zinc-700 bg-zinc-800/50 px-3 py-2 text-sm text-zinc-300 transition hover:border-zinc-600 hover:bg-zinc-800 disabled:opacity-50"
+              >
+                <span className={refreshing ? "animate-spin" : ""}>⟳</span>
+                {refreshing ? "Actualisation…" : "Actualiser le graphe"}
+              </button>
+
+              <button
+                type="button"
+                onClick={handleRescore}
+                disabled={scoring}
+                className="flex items-center justify-center gap-2 rounded-lg border border-violet-800/50 bg-violet-950/30 px-3 py-2 text-sm text-violet-300 transition hover:border-violet-700 hover:bg-violet-900/40 disabled:opacity-50"
+              >
+                <span className={scoring ? "animate-spin" : ""}>🧮</span>
+                {scoring ? "Calcul en cours…" : "Recalculer les scores"}
+              </button>
+
+              {!confirmPurge ? (
+                <button
+                  type="button"
+                  onClick={() => setConfirmPurge(true)}
+                  disabled={purging}
+                  className="flex items-center justify-center gap-2 rounded-lg border border-zinc-700 bg-zinc-800/50 px-3 py-2 text-sm text-red-400 transition hover:border-red-800 hover:bg-red-950/30 disabled:opacity-50"
+                >
+                  🗑 Supprimer toutes les données
+                </button>
+              ) : (
+                <div className="flex flex-col gap-1.5 rounded-lg border border-red-900 bg-red-950/30 p-3">
+                  <p className="text-xs text-red-300">
+                    Supprimer toutes les entités, œuvres, crédits, arêtes et scores ?
+                  </p>
+                  <div className="flex gap-2">
+                    <button
+                      type="button"
+                      onClick={handlePurge}
+                      disabled={purging}
+                      className="flex-1 rounded bg-red-700 px-2 py-1.5 text-xs font-medium text-white transition hover:bg-red-600 disabled:opacity-50"
+                    >
+                      {purging ? "Suppression…" : "Confirmer"}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmPurge(false)}
+                      disabled={purging}
+                      className="flex-1 rounded bg-zinc-700 px-2 py-1.5 text-xs text-zinc-300 transition hover:bg-zinc-600 disabled:opacity-50"
+                    >
+                      Annuler
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {actionMessage && (
+                <p
+                  className={`text-xs ${
+                    actionMessage.type === "success" ? "text-emerald-400" : "text-red-400"
+                  }`}
+                >
+                  {actionMessage.text}
+                </p>
+              )}
+            </div>
+
             <h3 className="mb-2 text-xs font-semibold uppercase tracking-wider text-zinc-400">Legend</h3>
             <div className="grid grid-cols-2 gap-1.5">
               {[

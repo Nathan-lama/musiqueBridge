@@ -13,6 +13,7 @@
 
 import { NextResponse } from "next/server";
 import { ingestMusicbrainz } from "@/lib/ingest/pipeline";
+import { computeAndStoreScores } from "@/lib/scoring";
 
 export async function POST(request: Request) {
   try {
@@ -38,9 +39,22 @@ export async function POST(request: Request) {
     console.log(`[api/ingest] Starting ingestion for MBID: ${mbid}`);
     const result = await ingestMusicbrainz(mbid);
 
+    // Auto-score all entities after ingestion so scores are immediately visible
+    console.log(`[api/ingest] Ingestion complete. Triggering scoring...`);
+    let scoringResult: { scored: number; durationMs: number } | null = null;
+    try {
+      const start = Date.now();
+      const scored = await computeAndStoreScores(undefined, false);
+      scoringResult = { scored: scored.length, durationMs: Date.now() - start };
+      console.log(`[api/ingest] Scored ${scored.length} entities in ${scoringResult.durationMs}ms`);
+    } catch (scoreErr) {
+      console.warn("[api/ingest] Scoring failed (non-fatal):", scoreErr);
+    }
+
     return NextResponse.json({
       ok: true,
       result,
+      scoring: scoringResult,
     });
   } catch (err) {
     console.error("[api/ingest] Unhandled error:", err);

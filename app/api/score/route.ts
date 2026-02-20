@@ -52,6 +52,7 @@ export async function POST(request: Request) {
         },
         influence: {
           pagerank: r.influence.pagerank,
+          betweenness: r.influence.betweenness,
           diversity: r.influence.collaborationDiversity,
           longevity: r.influence.longevity,
           roleImpact: r.influence.roleImpact,

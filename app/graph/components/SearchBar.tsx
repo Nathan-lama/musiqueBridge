@@ -86,6 +86,28 @@ export default function SearchBar({ onSelect, onImportDone, placeholder = "Searc
   // Cleanup on unmount
   useEffect(() => () => stopPolling(), [stopPolling]);
 
+  // ── Resume polling on mount if there's an active job ──────
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const res = await fetch("/api/ingest-bg/progress");
+        const data = await res.json();
+        const active: IngestProgress[] = data.active ?? [];
+        if (!cancelled && active.length > 0) {
+          // Resume polling the first active job
+          const job = active[0];
+          setProgress(job);
+          setSyncing(true);
+          startPolling(job.entityId);
+        }
+      } catch {
+        // ignore — no active jobs
+      }
+    })();
+    return () => { cancelled = true; };
+  }, [startPolling]);
+
   const search = useCallback(async (q: string) => {
     if (q.length < 2) {
       setResults([]);

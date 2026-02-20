@@ -116,7 +116,7 @@ export async function fetchArtist(mbid: string): Promise<MBArtist> {
 }
 
 /**
- * Fetch release groups (albums) for an artist.
+ * Fetch release groups (albums) for an artist (single page).
  */
 export async function fetchArtistReleaseGroups(
   mbid: string,
@@ -129,7 +129,27 @@ export async function fetchArtistReleaseGroups(
 }
 
 /**
- * Fetch recordings for an artist.
+ * Fetch ALL release groups for an artist, paginating automatically.
+ */
+export async function fetchAllArtistReleaseGroups(
+  mbid: string,
+): Promise<MBReleaseGroup[]> {
+  const PAGE = 100;
+  let offset = 0;
+  const all: MBReleaseGroup[] = [];
+  // eslint-disable-next-line no-constant-condition
+  while (true) {
+    const page = await fetchArtistReleaseGroups(mbid, PAGE, offset);
+    const items = page["release-groups"] ?? [];
+    all.push(...items);
+    if (all.length >= page["release-group-count"] || items.length < PAGE) break;
+    offset += PAGE;
+  }
+  return all;
+}
+
+/**
+ * Fetch recordings for an artist (single page).
  */
 export async function fetchArtistRecordings(
   mbid: string,
@@ -139,6 +159,26 @@ export async function fetchArtistRecordings(
   return mbFetch<MBRecordingBrowse>(
     `recording?artist=${mbid}&fmt=json&limit=${limit}&offset=${offset}&inc=artist-credits`,
   );
+}
+
+/**
+ * Fetch ALL recordings for an artist, paginating automatically.
+ */
+export async function fetchAllArtistRecordings(
+  mbid: string,
+): Promise<MBRecording[]> {
+  const PAGE = 100;
+  let offset = 0;
+  const all: MBRecording[] = [];
+  // eslint-disable-next-line no-constant-condition
+  while (true) {
+    const page = await fetchArtistRecordings(mbid, PAGE, offset);
+    const items = page.recordings ?? [];
+    all.push(...items);
+    if (all.length >= page["recording-count"] || items.length < PAGE) break;
+    offset += PAGE;
+  }
+  return all;
 }
 
 /**

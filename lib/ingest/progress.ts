@@ -83,3 +83,8 @@ export function failProgress(entityId: string, error: string): void {
 export function getProgress(entityId: string): IngestProgress | null {
   return store.get(entityId) ?? null;
 }
+
+/** Get all currently running jobs */
+export function getActiveJobs(): IngestProgress[] {
+  return Array.from(store.values()).filter((p) => p.status === "running");
+}

@@ -12,7 +12,7 @@ import { createServerClient } from "@/lib/supabase/server";
 import type { EntityRow } from "@/lib/supabase/types";
 import {
   fetchArtist,
-  fetchArtistReleaseGroups,
+  fetchAllArtistReleaseGroups,
   fetchReleaseGroup,
   fetchRecording,
   fetchRelease,
@@ -24,14 +24,18 @@ import {
   upsertRecording,
   insertCredit,
   inferCreditRole,
+  clearNormalizeCaches,
 } from "@/lib/ingest/normalize";
 import { buildEdgesForEntity, computeInitialScore } from "@/lib/ingest/build-edges";
 import type { MBArtistCredit } from "@/lib/ingest/musicbrainz-api";
 
-const MAX_QUICK_RECORDING_FETCHES = 15;
+
 
 export async function POST(request: Request) {
   try {
+    // Reset in-memory caches for this resync run
+    clearNormalizeCaches();
+
     const body = await request.json();
     const entityId = body?.entityId;
 
@@ -151,9 +155,8 @@ export async function POST(request: Request) {
         }
       }
 
-      // Fetch recordings to discover primary artists
-      const recsToFetch = recordingRels.slice(0, MAX_QUICK_RECORDING_FETCHES);
-      for (const rel of recsToFetch) {
+      // Fetch recordings to discover primary artists — no limit
+      for (const rel of recordingRels) {
         try {
           const fullRec = await fetchRecording(rel.recording!.id);
           if (fullRec["artist-credit"]) {
@@ -181,9 +184,8 @@ export async function POST(request: Request) {
       }
     }
 
-    // 4. Fetch release-groups
-    const rgResult = await fetchArtistReleaseGroups(mbid, 50);
-    const releaseGroups = rgResult["release-groups"] ?? [];
+    // 4. Fetch all release-groups (paginated)
+    const releaseGroups = await fetchAllArtistReleaseGroups(mbid);
 
     for (const rg of releaseGroups) {
       try {
@@ -216,7 +218,6 @@ export async function POST(request: Request) {
       .filter((rg) => rg["primary-type"] === "Album")
       .sort((a, b) => (b["first-release-date"] ?? "").localeCompare(a["first-release-date"] ?? ""));
 
-    const MAX_RESYNC_RELEASE_CRAWLS = 10;
     const releaseIds: string[] = [];
     for (const rg of albumRGs) {
       const fullRg = await fetchReleaseGroup(rg.id).catch(() => null);
@@ -226,7 +227,6 @@ export async function POST(request: Request) {
           releaseIds.push(official.id);
         }
       }
-      if (releaseIds.length >= MAX_RESYNC_RELEASE_CRAWLS) break;
     }
 
     for (const releaseId of releaseIds) {

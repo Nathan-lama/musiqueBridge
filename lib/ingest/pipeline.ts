@@ -14,8 +14,8 @@
 
 import {
   fetchArtist,
-  fetchArtistReleaseGroups,
-  fetchArtistRecordings,
+  fetchAllArtistReleaseGroups,
+  fetchAllArtistRecordings,
   fetchReleaseGroup,
   fetchRecording,
   type MBArtist,
@@ -30,23 +30,10 @@ import {
   upsertRecording,
   insertCredit,
   inferCreditRole,
+  clearNormalizeCaches,
 } from "./normalize";
 import { buildEdgesForEntity, computeInitialScore } from "./build-edges";
 import type { EntityRow } from "@/lib/supabase/types";
-
-// ── Config ──────────────────────────────────────────────────
-
-/** Max related artists to walk (1 hop) */
-const MAX_RELATED_ARTISTS = 15;
-
-/** Max release-groups per artist */
-const MAX_RELEASE_GROUPS = 50;
-
-/** Max recordings per artist (for credit analysis) */
-const MAX_RECORDINGS = 100;
-
-/** Max recordings to individually fetch from relations (to discover primary artists) */
-const MAX_RELATION_RECORDING_FETCHES = 30;
 
 // ── Pipeline result ─────────────────────────────────────────
 
@@ -67,6 +54,7 @@ export async function ingestMusicbrainz(
   seedMbid: string,
 ): Promise<IngestResult> {
   const start = Date.now();
+  clearNormalizeCaches();
   const result: IngestResult = {
     seedEntity: { id: "", name: "" },
     entitiesCreated: 0,
@@ -98,7 +86,7 @@ export async function ingestMusicbrainz(
     // ── Step 2: Collect related artists from MB relations ───
     const relatedMbids = extractRelatedArtistMbids(mbArtist);
     console.log(
-      `[ingest] Found ${relatedMbids.length} related artists, processing up to ${MAX_RELATED_ARTISTS}...`,
+      `[ingest] Found ${relatedMbids.length} related artists, processing all...`,
     );
 
     const artistsToProcess: Array<{
@@ -106,8 +94,8 @@ export async function ingestMusicbrainz(
       entity: EntityRow;
     }> = [{ mbid: seedMbid, entity: seedEntity }];
 
-    // Fetch + upsert related artists (1 hop)
-    for (const relMbid of relatedMbids.slice(0, MAX_RELATED_ARTISTS)) {
+    // Fetch + upsert related artists (1 hop) — no limit
+    for (const relMbid of relatedMbids) {
       try {
         const relMbArtist = await fetchArtist(relMbid);
         const relEntity = await upsertEntityFromMB(relMbArtist);
@@ -127,12 +115,8 @@ export async function ingestMusicbrainz(
       processedEntities.add(entity.id);
 
       try {
-        // Fetch release-groups
-        const rgResult = await fetchArtistReleaseGroups(
-          mbid,
-          MAX_RELEASE_GROUPS,
-        );
-        const releaseGroups = rgResult["release-groups"] ?? [];
+        // Fetch all release-groups (paginated)
+        const releaseGroups = await fetchAllArtistReleaseGroups(mbid);
 
         console.log(
           `[ingest] ${entity.name}: ${releaseGroups.length} release-groups`,
@@ -144,20 +128,19 @@ export async function ingestMusicbrainz(
 
           // Insert credits from artist-credit
           if (rg["artist-credit"]) {
-            await processArtistCredits(
+            const discovered = await processArtistCredits(
               rg["artist-credit"],
               workRow.id,
               result,
             );
+            for (const eid of discovered) {
+              if (!allEntityIds.includes(eid)) allEntityIds.push(eid);
+            }
           }
         }
 
-        // Fetch recordings (for more granular credits)
-        const recResult = await fetchArtistRecordings(
-          mbid,
-          MAX_RECORDINGS,
-        );
-        const recordings = recResult.recordings ?? [];
+        // Fetch all recordings (paginated)
+        const recordings = await fetchAllArtistRecordings(mbid);
 
         console.log(
           `[ingest] ${entity.name}: ${recordings.length} recordings`,
@@ -168,11 +151,14 @@ export async function ingestMusicbrainz(
           result.worksCreated++;
 
           if (rec["artist-credit"]) {
-            await processArtistCredits(
+            const discovered = await processArtistCredits(
               rec["artist-credit"],
               workRow.id,
               result,
             );
+            for (const eid of discovered) {
+              if (!allEntityIds.includes(eid)) allEntityIds.push(eid);
+            }
           }
         }
       } catch (err) {
@@ -301,7 +287,10 @@ async function processArtistRelations(
 
       // Process artist-credits → discover primary artists like Kanye, Travis, etc.
       if (fullRg["artist-credit"]) {
-        await processArtistCredits(fullRg["artist-credit"], workRow.id, result);
+        const discovered = await processArtistCredits(fullRg["artist-credit"], workRow.id, result);
+        for (const eid of discovered) {
+          if (!allEntityIds.includes(eid)) allEntityIds.push(eid);
+        }
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -312,19 +301,21 @@ async function processArtistRelations(
   // ── Fetch a batch of recordings to discover primary artists ─
   // For recording-rels we only have {id, title} — fetch full recording
   // with artist-credits to find out WHO the track belongs to.
-  const recsToFetch = recordingRels.slice(0, MAX_RELATION_RECORDING_FETCHES);
   console.log(
-    `[ingest] Fetching ${recsToFetch.length} recordings for artist discovery...`,
+    `[ingest] Fetching ${recordingRels.length} recordings for artist discovery...`,
   );
 
-  for (const rel of recsToFetch) {
+  for (const rel of recordingRels) {
     try {
       const fullRec = await fetchRecording(rel.recording!.id);
       if (fullRec["artist-credit"]) {
         const workRow = await upsertRecording(fullRec);
-        await processArtistCredits(fullRec["artist-credit"], workRow.id, result);
+        const discovered = await processArtistCredits(fullRec["artist-credit"], workRow.id, result);
+        for (const eid of discovered) {
+          if (!allEntityIds.includes(eid)) allEntityIds.push(eid);
+        }
 
-        // Track discovered artists for edge building
+        // Track discovered artists for edge building (secondary pass)
         for (const ac of fullRec["artist-credit"]) {
           try {
             const entity = await upsertEntityFromCredit(ac.artist);
@@ -365,15 +356,18 @@ function extractRelatedArtistMbids(mbArtist: MBArtist): string[] {
 /**
  * Process artist-credits array from a release-group or recording.
  * Upserts entities from credits and creates credit rows.
+ * Returns the entity IDs of all discovered/upserted entities.
  */
 async function processArtistCredits(
   artistCredits: MBArtistCredit[],
   workId: string,
   result: IngestResult,
-): Promise<void> {
+): Promise<string[]> {
+  const entityIds: string[] = [];
   for (const ac of artistCredits) {
     try {
       const entity = await upsertEntityFromCredit(ac.artist);
+      entityIds.push(entity.id);
 
       await insertCredit({
         workId,
@@ -392,4 +386,5 @@ async function processArtistCredits(
       result.errors.push(`Credit ${ac.artist.name}: ${msg}`);
     }
   }
+  return entityIds;
 }

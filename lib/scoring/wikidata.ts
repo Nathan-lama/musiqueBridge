@@ -258,27 +258,73 @@ export async function storeAwardSignals(
 function scoreAward(label: string): number {
   const l = label.toLowerCase();
 
-  // Top-tier (0.9-1.0)
+  // ── Tier 1 (1.0) — Universal excellence ───────────────────
   if (l.includes("grammy") && !l.includes("latin grammy")) return 1.0;
   if (l.includes("pulitzer")) return 1.0;
+
+  // ── Tier 1.5 (0.95) — Cross-domain prestige ──────────────
   if (l.includes("academy award") || l.includes("oscar")) return 0.95;
 
-  // High-tier (0.7-0.9)
+  // ── Tier 2 (0.85) — International major ───────────────────
   if (l.includes("brit award")) return 0.85;
   if (l.includes("latin grammy")) return 0.85;
+  if (l.includes("mercury prize")) return 0.85;
+  if (l.includes("victoires de la musique") || l.includes("victoire de la musique")) return 0.85;
+  if (l.includes("mama") && l.includes("africa")) return 0.85; // MTV Africa Music Awards
+  if (l.includes("echo") && l.includes("music")) return 0.85; // German Echo
+  if (l.includes("edison award")) return 0.85; // Netherlands
+  if (l.includes("polar music prize")) return 0.85; // Sweden — "Nobel of music"
+
+  // ── Tier 3 (0.80) — Culturally significant ────────────────
   if (l.includes("bet award")) return 0.8;
+  if (l.includes("mobo")) return 0.8; // UK Black music
+  if (l.includes("kora award")) return 0.8; // Pan-African
+  if (l.includes("headies")) return 0.8; // Nigeria
+  if (l.includes("south african music award") || l.includes("sama")) return 0.8;
+  if (l.includes("japan gold disc")) return 0.8;
+  if (l.includes("japan record award")) return 0.8;
+
+  // ── Tier 4 (0.75) — Industry recognition ──────────────────
   if (l.includes("mtv")) return 0.75;
   if (l.includes("billboard")) return 0.75;
   if (l.includes("american music award")) return 0.75;
-  if (l.includes("mercury prize")) return 0.85;
-  if (l.includes("juno")) return 0.7;
-  if (l.includes("aria")) return 0.7;
+  if (l.includes("ivor novello")) return 0.75; // UK songwriting
+  if (l.includes("apra") && l.includes("award")) return 0.75; // Australasian songwriting
+  if (l.includes("gaon chart") || l.includes("circle chart")) return 0.75; // South Korea
+  if (l.includes("golden melody")) return 0.75; // Taiwan
+  if (l.includes("genie award") || l.includes("canadian screen")) return 0.75;
 
-  // Mid-tier (0.4-0.7)
-  if (l.includes("award") || l.includes("prize")) return 0.5;
-  if (l.includes("nomination")) return 0.3;
+  // ── Tier 5 (0.70) — National awards ───────────────────────
+  if (l.includes("juno")) return 0.7; // Canada
+  if (l.includes("aria")) return 0.7; // Australia
+  if (l.includes("nrj music award") || l.includes("nrj")) return 0.7; // France
+  if (l.includes("afrima")) return 0.7; // All Africa
+  if (l.includes("lunas del auditorio")) return 0.7; // Mexico
+  if (l.includes("premios gardel")) return 0.7; // Argentina
+  if (l.includes("premios lo nuestro")) return 0.7;
+  if (l.includes("fonogram")) return 0.7; // Sweden / Hungary
+  if (l.includes("spellemannprisen")) return 0.7; // Norway
+  if (l.includes("p3 guld")) return 0.7; // Sweden
+  if (l.includes("Žebřík") || l.includes("zebrik")) return 0.7; // Czech Republic
+
+  // ── Tier 6 (0.65) — Regional / genre-specific ─────────────
+  if (l.includes("victoires du jazz")) return 0.65;
+  if (l.includes("tropiques")) return 0.65;
+  if (l.includes("urban music award")) return 0.65;
+  if (l.includes("gospel music award")) return 0.65;
+  if (l.includes("country music association") || l.includes("cma award")) return 0.65;
+  if (l.includes("dove award")) return 0.65; // Gospel
+  if (l.includes("metal hammer")) return 0.65;
+  if (l.includes("kerrang")) return 0.65;
+  if (l.includes("independent music award")) return 0.65;
+
+  // ── Hall of Fame (0.90) ───────────────────────────────────
   if (l.includes("hall of fame")) return 0.9;
-  if (l.includes("honor")) return 0.4;
+
+  // ── Generic patterns ──────────────────────────────────────
+  if (l.includes("award") || l.includes("prize") || l.includes("prix")) return 0.5;
+  if (l.includes("nomination") || l.includes("nominee") || l.includes("nominé")) return 0.3;
+  if (l.includes("honor") || l.includes("honour") || l.includes("honneur")) return 0.4;
 
   return 0.4; // Unknown award — still counts for something
 }

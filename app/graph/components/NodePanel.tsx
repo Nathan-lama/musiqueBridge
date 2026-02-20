@@ -131,8 +131,24 @@ type TabId = "discography" | "credits" | "connections";
 export default function NodePanel({ node, onClose, onWorkClick }: NodePanelProps) {
   const [detail, setDetail] = useState<EntityDetail | null>(null);
   const [loading, setLoading] = useState(false);
+  const [resyncing, setResyncing] = useState(false);
+  const [resyncMsg, setResyncMsg] = useState<{ text: string; type: "ok" | "err" } | null>(null);
   const [activeTab, setActiveTab] = useState<TabId>("discography");
   const [expandedWork, setExpandedWork] = useState<string | null>(null);
+
+  // Fetch entity detail
+  const fetchDetail = async (entityId: string) => {
+    setLoading(true);
+    try {
+      const r = await fetch(`/api/entity/${entityId}`);
+      const data = await r.json();
+      setDetail(data);
+    } catch {
+      // ignore
+    } finally {
+      setLoading(false);
+    }
+  };
 
   useEffect(() => {
     if (!node) {
@@ -140,23 +156,57 @@ export default function NodePanel({ node, onClose, onWorkClick }: NodePanelProps
       return;
     }
 
-    let cancelled = false;
-    setLoading(true);
     setActiveTab("discography");
     setExpandedWork(null);
-
-    fetch(`/api/entity/${node.id}`)
-      .then((r) => r.json())
-      .then((data) => {
-        if (!cancelled) setDetail(data);
-      })
-      .catch(() => {})
-      .finally(() => {
-        if (!cancelled) setLoading(false);
-      });
-
-    return () => { cancelled = true; };
+    setResyncMsg(null);
+    fetchDetail(node.id);
   }, [node?.id]);
+
+  // ── Resync handler ────────────────────────────────────────
+
+  const handleResync = async () => {
+    if (!node) return;
+    setResyncing(true);
+    setResyncMsg(null);
+    try {
+      // 1. Re-ingest from MusicBrainz
+      const res = await fetch("/api/resync", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ entityId: node.id }),
+      });
+      const data = await res.json();
+      if (!data.ok) {
+        setResyncMsg({ text: data.error ?? "Échec de la synchronisation", type: "err" });
+        setResyncing(false);
+        return;
+      }
+
+      // 2. Re-score this entity (+ neighbours for accurate peer/indirect metrics)
+      try {
+        await fetch("/api/score", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ entityIds: [node.id] }),
+        });
+      } catch {
+        // non-fatal
+      }
+
+      // 3. Refresh the panel detail
+      await fetchDetail(node.id);
+
+      const stats = data.stats;
+      setResyncMsg({
+        text: `Synchronisé — ${stats?.newWorks ?? 0} œuvres, ${stats?.newCredits ?? 0} crédits, ${stats?.newEdges ?? 0} liens`,
+        type: "ok",
+      });
+    } catch {
+      setResyncMsg({ text: "Erreur réseau", type: "err" });
+    } finally {
+      setResyncing(false);
+    }
+  };
 
   // Aggregate role counts for "credits" tab
   const roleCounts = useMemo(() => {
@@ -248,6 +298,22 @@ export default function NodePanel({ node, onClose, onWorkClick }: NodePanelProps
           <ScoreChip label="Centr." value={node.scores.centrality} color="text-sky-400" />
           <ScoreChip label="Final" value={node.scores.final} color="text-amber-400" />
         </div>
+
+        {/* Resync button */}
+        <button
+          type="button"
+          onClick={handleResync}
+          disabled={resyncing}
+          className="mt-2 flex w-full items-center justify-center gap-2 rounded-lg border border-zinc-700 bg-zinc-800/60 px-3 py-1.5 text-xs text-zinc-300 transition hover:border-sky-700 hover:bg-sky-950/30 hover:text-sky-300 disabled:opacity-50"
+        >
+          <span className={resyncing ? "animate-spin" : ""}>🔄</span>
+          {resyncing ? "Synchronisation…" : "Resynchroniser"}
+        </button>
+        {resyncMsg && (
+          <p className={`mt-1 text-[11px] ${resyncMsg.type === "ok" ? "text-emerald-400" : "text-red-400"}`}>
+            {resyncMsg.text}
+          </p>
+        )}
 
         {/* Tabs */}
         <div className="mt-3 flex gap-1">

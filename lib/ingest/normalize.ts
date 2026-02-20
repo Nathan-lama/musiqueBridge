@@ -56,6 +56,21 @@ function normalizeDate(dateStr?: string | null): string | null {
   return null;
 }
 
+// ── In-memory caches for a single ingest run ───────────────
+// These avoid redundant DB SELECTs when the same entity/work is encountered
+// hundreds of times during a pipeline run.
+
+const entityCacheByMbid = new Map<string, EntityRow>();
+const workCacheByMbid = new Map<string, WorkRow>();
+const creditDedup = new Set<string>(); // "workId|entityId|role"
+
+/** Clear all in-memory caches. Call at the start of each ingest. */
+export function clearNormalizeCaches(): void {
+  entityCacheByMbid.clear();
+  workCacheByMbid.clear();
+  creditDedup.clear();
+}
+
 // ── Entity upsert ───────────────────────────────────────────
 
 /**
@@ -63,6 +78,10 @@ function normalizeDate(dateStr?: string | null): string | null {
  * Returns the entity row (existing or newly created).
  */
 export async function upsertEntityFromMB(mb: MBArtist): Promise<EntityRow> {
+  // Fast path: in-memory cache
+  const cached = entityCacheByMbid.get(mb.id);
+  if (cached) return cached;
+
   const sb = createServerClient();
 
   // Check if entity already exists by external_ids ->> 'musicbrainz'
@@ -94,6 +113,7 @@ export async function upsertEntityFromMB(mb: MBArtist): Promise<EntityRow> {
       .single()) as { data: EntityRow; error: { message: string } | null };
 
     if (error) throw new Error(`Entity update failed: ${error.message}`);
+    entityCacheByMbid.set(mb.id, updated);
     return updated;
   }
 
@@ -115,6 +135,7 @@ export async function upsertEntityFromMB(mb: MBArtist): Promise<EntityRow> {
     .single()) as { data: EntityRow; error: { message: string } | null };
 
   if (error) throw new Error(`Entity insert failed: ${error.message}`);
+  entityCacheByMbid.set(mb.id, created);
   return created;
 }
 
@@ -124,6 +145,10 @@ export async function upsertEntityFromMB(mb: MBArtist): Promise<EntityRow> {
 export async function upsertEntityFromCredit(
   ac: MBArtistCredit["artist"],
 ): Promise<EntityRow> {
+  // Fast path: in-memory cache
+  const cached = entityCacheByMbid.get(ac.id);
+  if (cached) return cached;
+
   const sb = createServerClient();
 
   const { data: existing } = (await sb
@@ -132,7 +157,10 @@ export async function upsertEntityFromCredit(
     .filter("external_ids->>musicbrainz", "eq", ac.id)
     .maybeSingle()) as { data: EntityRow | null };
 
-  if (existing) return existing;
+  if (existing) {
+    entityCacheByMbid.set(ac.id, existing);
+    return existing;
+  }
 
   const { data: created, error } = (await sb
     .from("entities")
@@ -151,6 +179,7 @@ export async function upsertEntityFromCredit(
     .single()) as { data: EntityRow; error: { message: string } | null };
 
   if (error) throw new Error(`Credit entity insert failed: ${error.message}`);
+  entityCacheByMbid.set(ac.id, created);
   return created;
 }
 
@@ -162,6 +191,10 @@ export async function upsertEntityFromCredit(
 export async function upsertReleaseGroup(
   rg: MBReleaseGroup,
 ): Promise<WorkRow> {
+  // Fast path: in-memory cache
+  const cached = workCacheByMbid.get(rg.id);
+  if (cached) return cached;
+
   const sb = createServerClient();
 
   const { data: existing } = (await sb
@@ -170,7 +203,10 @@ export async function upsertReleaseGroup(
     .filter("external_ids->>musicbrainz", "eq", rg.id)
     .maybeSingle()) as { data: WorkRow | null };
 
-  if (existing) return existing;
+  if (existing) {
+    workCacheByMbid.set(rg.id, existing);
+    return existing;
+  }
 
   const { data: created, error } = (await sb
     .from("works")
@@ -186,6 +222,7 @@ export async function upsertReleaseGroup(
     .single()) as { data: WorkRow; error: { message: string } | null };
 
   if (error) throw new Error(`Work (release-group) insert failed: ${error.message}`);
+  workCacheByMbid.set(rg.id, created);
   return created;
 }
 
@@ -196,6 +233,21 @@ export async function upsertRecording(
   rec: MBRecording,
   parentWorkId?: string,
 ): Promise<WorkRow> {
+  // Fast path: in-memory cache
+  const cached = workCacheByMbid.get(rec.id);
+  if (cached) {
+    // Still update parent if needed
+    if (parentWorkId && !cached.parent_id) {
+      const sb = createServerClient();
+      await sb
+        .from("works")
+        .update({ parent_id: parentWorkId } as never)
+        .eq("id", cached.id);
+      cached.parent_id = parentWorkId;
+    }
+    return cached;
+  }
+
   const sb = createServerClient();
 
   const { data: existing } = (await sb
@@ -211,7 +263,9 @@ export async function upsertRecording(
         .from("works")
         .update({ parent_id: parentWorkId } as never)
         .eq("id", existing.id);
+      existing.parent_id = parentWorkId;
     }
+    workCacheByMbid.set(rec.id, existing);
     return existing;
   }
 
@@ -229,6 +283,7 @@ export async function upsertRecording(
     .single()) as { data: WorkRow; error: { message: string } | null };
 
   if (error) throw new Error(`Work (recording) insert failed: ${error.message}`);
+  workCacheByMbid.set(rec.id, created);
   return created;
 }
 
@@ -269,9 +324,14 @@ export async function insertCredit(params: {
   role: CreditRole;
   raw?: Record<string, unknown>;
 }): Promise<void> {
+  // Fast path: in-memory dedup
+  const key = `${params.workId}|${params.entityId}|${params.role}`;
+  if (creditDedup.has(key)) return;
+  creditDedup.add(key);
+
   const sb = createServerClient();
 
-  // Check for existing credit to avoid exact duplicates
+  // Check for existing credit to avoid exact duplicates (pre-existing in DB)
   const { data: existing } = await sb
     .from("credits")
     .select("id")
