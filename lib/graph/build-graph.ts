@@ -1,103 +1,107 @@
 import type { GraphData, GraphNode, GraphEdge, GraphEvidence } from "@/lib/types/graph";
 import type { FilterState } from "@/lib/types/filters";
 import { QUALITY_THRESHOLDS } from "@/lib/types/filters";
-import { createServerClient } from "@/lib/supabase/server";
-import type { EntityRow, EntityScoreRow, EdgeRow, EntityType } from "@/lib/supabase/types";
 import { computeNodeSize } from "@/lib/graph/scoring";
-
-// ── Joined row shapes from Supabase queries ─────────────────
-
-type EntityWithScore = EntityRow & {
-  entity_scores: EntityScoreRow | null;
-};
-
-type EdgeEnriched = EdgeRow & {
-  source_entity: { name: string; type: EntityType } | null;
-  target_entity: { name: string; type: EntityType } | null;
-};
+import { query } from "@/lib/db";
 
 /**
- * Fetch graph data from Supabase and transform into GraphData.
+ * Fetch graph data from local PG and transform into GraphData.
  * Applies server-side filters.
  */
 export async function buildGraph(filters: FilterState): Promise<GraphData> {
-  const supabase = createServerClient();
+  // ── Fetch ALL entities with scores ────────────────────────
+  const entities = await query<{
+    id: string;
+    name: string;
+    type: string;
+    image_url: string | null;
+    country: string | null;
+    start_year: number | null;
+    end_year: number | null;
+    score_quality: number | null;
+    score_influence: number | null;
+    score_centrality: number | null;
+    score_final: number | null;
+  }>(`
+    SELECT e.id, e.name, e.type, e.image_url, e.country, e.start_year, e.end_year,
+           es.score_quality, es.score_influence, es.score_centrality, es.score_final
+    FROM musiqueos.entities e
+    LEFT JOIN musiqueos.entity_scores es ON es.entity_id = e.id
+  `);
 
-  // ── Fetch ALL entities with scores (paginated to bypass Supabase 1000-row default) ─
-  const allEntities: EntityWithScore[] = [];
-  const PAGE = 1000;
-  let offset = 0;
-  // eslint-disable-next-line no-constant-condition
-  while (true) {
-    const { data, error } = await supabase
-      .from("entities")
-      .select("*, entity_scores(*)")
-      .range(offset, offset + PAGE - 1);
-    if (error) throw new Error(`Entities fetch failed: ${error.message}`);
-    const rows = (data as EntityWithScore[] | null) ?? [];
-    allEntities.push(...rows);
-    if (rows.length < PAGE) break;
-    offset += PAGE;
-  }
-
-  const entities = allEntities;
-
-  // Apply quality tier filter in-memory (score is on joined table)
+  // Apply quality tier filter
   const filteredEntities = entities.filter((e) => {
-    const score = e.entity_scores?.score_final ?? 0;
+    const score = e.score_final ?? 0;
     if (filters.qualityTier === "high") return score >= QUALITY_THRESHOLDS.high;
     if (filters.qualityTier === "top") return score >= QUALITY_THRESHOLDS.top;
     return true;
   });
 
-  // ── Fetch ALL edges (paginated) ───────────────────────────
-  // We build the base filter params, then paginate through all results.
-  const allEdges: EdgeEnriched[] = [];
-  offset = 0;
-  // eslint-disable-next-line no-constant-condition
-  while (true) {
-    let q = supabase
-      .from("edges")
-      .select("*, source_entity:entities!edges_source_entity_id_fkey(name, type), target_entity:entities!edges_target_entity_id_fkey(name, type)")
-      .range(offset, offset + PAGE - 1);
+  // ── Fetch edges with filters ──────────────────────────────
+  const conditions: string[] = [];
+  const params: unknown[] = [];
+  let paramIdx = 1;
 
-    if (filters.edgeTypes.length > 0) {
-      q = q.in("edge_type", filters.edgeTypes);
-    }
-    if (filters.minWeight > 0) {
-      q = q.gte("weight", filters.minWeight);
-    }
-    if (filters.epochRange[0] > 1950) {
-      q = q.or(`last_year.gte.${filters.epochRange[0]},last_year.is.null`);
-    }
-    if (filters.epochRange[1] < 2026) {
-      q = q.or(`first_year.lte.${filters.epochRange[1]},first_year.is.null`);
-    }
-
-    const { data, error } = await q;
-    if (error) throw new Error(`Edges fetch failed: ${error.message}`);
-    const rows = (data as EdgeEnriched[] | null) ?? [];
-    allEdges.push(...rows);
-    if (rows.length < PAGE) break;
-    offset += PAGE;
+  if (filters.edgeTypes.length > 0) {
+    conditions.push(`e.edge_type = ANY($${paramIdx}::musiqueos.edge_type[])`);
+    params.push(filters.edgeTypes);
+    paramIdx++;
+  }
+  if (filters.minWeight > 0) {
+    conditions.push(`e.weight >= $${paramIdx}`);
+    params.push(filters.minWeight);
+    paramIdx++;
+  }
+  if (filters.epochRange[0] > 1950) {
+    conditions.push(`(e.last_year >= $${paramIdx} OR e.last_year IS NULL)`);
+    params.push(filters.epochRange[0]);
+    paramIdx++;
+  }
+  if (filters.epochRange[1] < 2026) {
+    conditions.push(`(e.first_year <= $${paramIdx} OR e.first_year IS NULL)`);
+    params.push(filters.epochRange[1]);
+    paramIdx++;
   }
 
-  const edges = allEdges;
+  const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
+
+  const edges = await query<{
+    id: string;
+    source_entity_id: string;
+    target_entity_id: string;
+    edge_type: string;
+    weight: number;
+    first_year: number | null;
+    last_year: number | null;
+    evidence: unknown;
+    source_name: string;
+    source_type: string;
+    target_name: string;
+    target_type: string;
+  }>(`
+    SELECT e.id, e.source_entity_id, e.target_entity_id, e.edge_type::text,
+           e.weight, e.first_year, e.last_year, e.evidence,
+           src.name AS source_name, src.type::text AS source_type,
+           tgt.name AS target_name, tgt.type::text AS target_type
+    FROM musiqueos.edges e
+    JOIN musiqueos.entities src ON src.id = e.source_entity_id
+    JOIN musiqueos.entities tgt ON tgt.id = e.target_entity_id
+    ${whereClause}
+  `, params);
 
   // ── Transform to graph format ─────────────────────────────
   const entityIds = new Set(filteredEntities.map((e) => e.id));
 
   const graphNodes: GraphNode[] = filteredEntities.map((e) => {
-    const scores = e.entity_scores;
     const subScores = {
-      quality: scores?.score_quality ?? 0,
-      influence: scores?.score_influence ?? 0,
-      centrality: scores?.score_centrality ?? 0,
+      quality: e.score_quality ?? 0,
+      influence: e.score_influence ?? 0,
+      centrality: e.score_centrality ?? 0,
     };
     return {
       id: e.id,
       label: e.name,
-      type: e.type,
+      type: e.type as GraphNode["type"],
       size: computeNodeSize(subScores, e.type, filters.producerPriority),
       imageUrl: e.image_url ?? undefined,
       country: e.country ?? undefined,
@@ -105,19 +109,18 @@ export async function buildGraph(filters: FilterState): Promise<GraphData> {
       endYear: e.end_year ?? undefined,
       scores: {
         ...subScores,
-        final: scores?.score_final ?? 0,
+        final: e.score_final ?? 0,
       },
     };
   });
 
   const graphEdges: GraphEdge[] = edges
-    // Only include edges where both endpoints are in the node set
     .filter((e) => entityIds.has(e.source_entity_id) && entityIds.has(e.target_entity_id))
     .map((e) => ({
       id: e.id,
       source: e.source_entity_id,
       target: e.target_entity_id,
-      type: e.edge_type,
+      type: e.edge_type as GraphEdge["type"],
       weight: e.weight,
       firstYear: e.first_year ?? undefined,
       lastYear: e.last_year ?? undefined,
@@ -126,8 +129,6 @@ export async function buildGraph(filters: FilterState): Promise<GraphData> {
 
   return { nodes: graphNodes, edges: graphEdges };
 }
-
-// scoreToSize is now replaced by computeNodeSize() from lib/graph/scoring.ts
 
 function parseEvidence(raw: unknown): GraphEvidence[] {
   if (!Array.isArray(raw)) return [];

@@ -11,8 +11,7 @@
  * All scores are normalized to [0, 1].
  */
 
-import { createServerClient } from "@/lib/supabase/server";
-import type { EdgeRow, EntityRow, CreditRole, EntityScoreRow } from "@/lib/supabase/types";
+import { query } from "@/lib/db";
 
 // ── Constants ───────────────────────────────────────────────
 
@@ -426,14 +425,12 @@ interface RoleImpactInfo {
 }
 
 async function computeRoleImpact(entityId: string): Promise<RoleImpactInfo> {
-  const sb = createServerClient();
+  const credits = await query<{ role: string }>(
+    `SELECT role FROM musiqueos.credits WHERE entity_id = $1`,
+    [entityId],
+  );
 
-  const { data: credits } = await sb
-    .from("credits")
-    .select("role")
-    .eq("entity_id", entityId);
-
-  if (!credits || credits.length === 0) {
+  if (credits.length === 0) {
     return { totalCredits: 0, highImpactCredits: 0, avgImpact: 0, score: 0 };
   }
 
@@ -441,8 +438,7 @@ async function computeRoleImpact(entityId: string): Promise<RoleImpactInfo> {
   let highImpactCount = 0;
 
   for (const c of credits) {
-    const role = (c as { role: string }).role;
-    const impact = ROLE_IMPACT[role] ?? 0.3;
+    const impact = ROLE_IMPACT[c.role] ?? 0.3;
     impactSum += impact;
     if (impact >= 0.7) highImpactCount++;
   }
@@ -468,8 +464,6 @@ async function computeIndirectImpact(
   entityId: string,
   edges: GraphEdge[],
 ): Promise<{ neighbourAvgQuality: number; score: number }> {
-  const sb = createServerClient();
-
   // Get connected entity IDs
   const neighbourIds = new Set<string>();
   for (const e of edges) {
@@ -480,12 +474,13 @@ async function computeIndirectImpact(
   if (neighbourIds.size === 0) return { neighbourAvgQuality: 0, score: 0 };
 
   // Fetch their scores
-  const { data: scores } = (await sb
-    .from("entity_scores")
-    .select("score_final")
-    .in("entity_id", [...neighbourIds])) as { data: Array<{ score_final: number }> | null };
+  const scores = await query<{ score_final: number }>(
+    `SELECT score_final FROM musiqueos.entity_scores
+     WHERE entity_id = ANY($1)`,
+    [[...neighbourIds]],
+  );
 
-  if (!scores || scores.length === 0) return { neighbourAvgQuality: 0, score: 0.1 };
+  if (scores.length === 0) return { neighbourAvgQuality: 0, score: 0.1 };
 
   const avg = scores.reduce((sum, s) => sum + s.score_final, 0) / scores.length;
 
@@ -498,45 +493,40 @@ async function computeIndirectImpact(
 // ── Main: compute influence for all entities ────────────────
 
 /**
- * Load the full graph from Supabase and compute influence scores for
+ * Load the full graph and compute influence scores for
  * all entities, or a specific set.
  */
 export async function computeInfluenceScores(
   entityIds?: string[],
 ): Promise<Map<string, InfluenceBreakdown>> {
-  const sb = createServerClient();
-
   // 1. Load all entities
-  const { data: allEntities } = (await sb
-    .from("entities")
-    .select("id, type, country, start_year, end_year, name")) as {
-    data: Array<{
-      id: string;
-      type: string;
-      country: string | null;
-      start_year: number | null;
-      end_year: number | null;
-      name: string;
-    }> | null;
-  };
+  const allEntities = await query<{
+    id: string;
+    type: string;
+    country: string | null;
+    start_year: number | null;
+    end_year: number | null;
+    name: string;
+  }>(
+    `SELECT id, type, country, start_year, end_year, name FROM musiqueos.entities`,
+  );
 
-  if (!allEntities || allEntities.length === 0) return new Map();
+  if (allEntities.length === 0) return new Map();
 
   // 2. Load all edges
-  const { data: allEdges } = (await sb
-    .from("edges")
-    .select("source_entity_id, target_entity_id, weight, edge_type, first_year, last_year")) as {
-    data: Array<{
-      source_entity_id: string;
-      target_entity_id: string;
-      weight: number;
-      edge_type: string;
-      first_year: number | null;
-      last_year: number | null;
-    }> | null;
-  };
+  const allEdges = await query<{
+    source_entity_id: string;
+    target_entity_id: string;
+    weight: number;
+    edge_type: string;
+    first_year: number | null;
+    last_year: number | null;
+  }>(
+    `SELECT source_entity_id, target_entity_id, weight, edge_type, first_year, last_year
+     FROM musiqueos.edges`,
+  );
 
-  const edges: GraphEdge[] = (allEdges ?? []).map((e) => ({
+  const edges: GraphEdge[] = allEdges.map((e) => ({
     source: e.source_entity_id,
     target: e.target_entity_id,
     weight: e.weight,

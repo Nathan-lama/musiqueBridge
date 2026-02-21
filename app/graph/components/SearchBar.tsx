@@ -151,6 +151,7 @@ export default function SearchBar({ onSelect, onImportDone, onLiveUpdate, placeh
     if (r.source === "musicbrainz" && r.mbid) {
       setImporting(r.mbid);
       try {
+        // Phase 1: Quick import (entity only)
         const res = await fetch("/api/ingest-quick", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -163,9 +164,22 @@ export default function SearchBar({ onSelect, onImportDone, onLiveUpdate, placeh
           setImporting(null);
           onSelect(data.entity);
 
-          // Fire background relation processing (no await — non-blocking)
-          if (data.hasRelations) {
-            startPolling(data.entity.id);
+          // Phase 2: Try local ETL first (instant), fall back to API-based
+          startPolling(data.entity.id);
+
+          // Try local MusicBrainz DB first
+          const localRes = await fetch("/api/ingest-local", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ mbid: r.mbid }),
+          }).catch(() => null);
+
+          if (localRes && localRes.status === 202) {
+            // Local ETL started — poll its progress
+            console.log("[search] Local ETL started for", r.mbid);
+          } else if (data.hasRelations) {
+            // Fall back to API-based background ingest
+            console.log("[search] Falling back to API-based ingest for", r.mbid);
             fetch("/api/ingest-bg", {
               method: "POST",
               headers: { "Content-Type": "application/json" },
@@ -191,23 +205,32 @@ export default function SearchBar({ onSelect, onImportDone, onLiveUpdate, placeh
 
   const handleResync = async (e: React.MouseEvent, r: SearchResult) => {
     e.stopPropagation();
+    if (!r.mbid) return;            // no MusicBrainz id → nothing to resync
     setResyncing(r.id);
+    setIsOpen(false);
+    setQuery(r.name);
+
+    // Select the entity immediately so the graph focuses on it
+    onSelect(r);
+
+    // Start progress polling
+    startPolling(r.id);
+
     try {
-      const res = await fetch("/api/resync", {
+      // Launch the full background ETL (same as import Phase 2)
+      const res = await fetch("/api/ingest-local", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ entityId: r.id }),
+        body: JSON.stringify({ mbid: r.mbid }),
       });
-      const data = await res.json();
-      if (data.ok && data.entity) {
-        setQuery(data.entity.name);
-        setIsOpen(false);
-        setResyncing(null);
-        onSelect(data.entity);
-        return;
+      if (!res.ok) {
+        console.error("[resync] ingest-local failed:", res.status);
+        stopPolling();
+        setSyncing(false);
       }
     } catch {
-      // fall through
+      stopPolling();
+      setSyncing(false);
     }
     setResyncing(null);
   };

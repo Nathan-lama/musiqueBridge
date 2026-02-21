@@ -36,6 +36,8 @@ interface GraphCanvasProps {
   nodes: GraphNode[];
   edges: GraphEdge[];
   selectedNodeId: string | null;
+  /** When set, the camera smoothly pans & zooms to this node */
+  focusNodeId: string | null;
   highlightedPath: string[] | null;
   onNodeClick: (node: GraphNode) => void;
   onEdgeClick: (edge: GraphEdge) => void;
@@ -70,6 +72,7 @@ export default function GraphCanvas({
   nodes,
   edges,
   selectedNodeId,
+  focusNodeId,
   highlightedPath,
   onNodeClick,
   onEdgeClick,
@@ -119,6 +122,24 @@ export default function GraphCanvas({
 
     return { nodes: fgNodes, links: fgLinks };
   }, [nodes, edges]);
+
+  // ── Focus on a specific node ─────────────────────────────
+  const prevFocusRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!focusNodeId || focusNodeId === prevFocusRef.current) return;
+    prevFocusRef.current = focusNodeId;
+    // Wait a tick for force-graph to settle node positions
+    const timer = setTimeout(() => {
+      const fg = fgRef.current;
+      if (!fg) return;
+      const node = graphData.nodes.find((n) => n.id === focusNodeId);
+      if (node && node.x != null && node.y != null) {
+        fg.centerAt(node.x, node.y, 800);
+        fg.zoom(4, 800);
+      }
+    }, 300);
+    return () => clearTimeout(timer);
+  }, [focusNodeId, graphData.nodes]);
 
   // Zoom to fit only on first load or large data changes (not on every live update)
   const prevCountRef = useRef({ nodes: 0, edges: 0 });

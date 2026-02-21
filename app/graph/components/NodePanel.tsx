@@ -496,7 +496,7 @@ export default function NodePanel({ node, onClose, onWorkClick, onEdgeClick, onE
             )}
 
             {/* Aliases */}
-            {detail?.entity.aliases && detail.entity.aliases.length > 0 && activeTab === "discography" && (
+            {detail?.entity?.aliases && detail.entity.aliases.length > 0 && activeTab === "discography" && (
               <div className="mt-5">
                 <h3 className="mb-1.5 text-xs font-semibold uppercase tracking-wider text-zinc-400">Aussi connu comme</h3>
                 <div className="flex flex-wrap gap-1.5">
@@ -510,7 +510,7 @@ export default function NodePanel({ node, onClose, onWorkClick, onEdgeClick, onE
             )}
 
             {/* External links */}
-            {detail?.entity.external_ids && activeTab === "discography" && (
+            {detail?.entity?.external_ids && activeTab === "discography" && (
               <ExternalLinks ids={detail.entity.external_ids} />
             )}
           </>

@@ -11,7 +11,7 @@
  * Uses the HTTP cache for 7-day TTL like MB/Discogs.
  */
 
-import { createServerClient } from "@/lib/supabase/server";
+import { query as dbQuery, queryOne } from "@/lib/db";
 
 // ── Constants ───────────────────────────────────────────────
 
@@ -38,24 +38,23 @@ export interface WikidataArtistInfo {
 // ── Cache helpers ───────────────────────────────────────────
 
 async function cacheGet(url: string): Promise<unknown | null> {
-  const sb = createServerClient();
-  const { data } = (await sb
-    .from("http_cache")
-    .select("response, fetched_at")
-    .eq("url", url)
-    .maybeSingle()) as { data: { response: unknown; fetched_at: string } | null };
+  const row = await queryOne<{ response: unknown; fetched_at: string }>(
+    `SELECT response, fetched_at FROM musiqueos.http_cache WHERE url = $1`,
+    [url],
+  );
 
-  if (!data) return null;
-  const age = Date.now() - new Date(data.fetched_at).getTime();
+  if (!row) return null;
+  const age = Date.now() - new Date(row.fetched_at).getTime();
   if (age > CACHE_TTL_MS) return null;
-  return data.response;
+  return row.response;
 }
 
 async function cacheSet(url: string, response: unknown): Promise<void> {
-  const sb = createServerClient();
-  await (sb.from("http_cache") as ReturnType<typeof sb.from>).upsert(
-    { url, response: response as Record<string, unknown>, fetched_at: new Date().toISOString() } as never,
-    { onConflict: "url" },
+  await dbQuery(
+    `INSERT INTO musiqueos.http_cache (url, response, fetched_at)
+     VALUES ($1, $2, now())
+     ON CONFLICT (url) DO UPDATE SET response = $2, fetched_at = now()`,
+    [url, JSON.stringify(response)],
   );
 }
 
@@ -71,14 +70,14 @@ export async function resolveWikidataId(mbid: string): Promise<string | null> {
   const cached = await cacheGet(cacheKey);
   if (cached) return (cached as { qid: string | null }).qid;
 
-  const query = `
+  const sparql = `
     SELECT ?item WHERE {
       ?item wdt:P434 "${mbid}" .
     } LIMIT 1
   `.trim();
 
   try {
-    const url = `${WD_SPARQL}?query=${encodeURIComponent(query)}&format=json`;
+    const url = `${WD_SPARQL}?query=${encodeURIComponent(sparql)}&format=json`;
     const res = await fetch(url, {
       headers: {
         "User-Agent": WD_USER_AGENT,
@@ -122,7 +121,7 @@ export async function fetchWikidataArtistInfo(
   if (cached) return cached as WikidataArtistInfo;
 
   // SPARQL: fetch awards + genres in a single query via UNION
-  const query = `
+  const sparql = `
     SELECT ?awardLabel ?award ?awardDate ?categoryLabel ?genreLabel WHERE {
       {
         wd:${wikidataId} wdt:P166 ?award .
@@ -138,7 +137,7 @@ export async function fetchWikidataArtistInfo(
   `.trim();
 
   try {
-    const url = `${WD_SPARQL}?query=${encodeURIComponent(query)}&format=json`;
+    const url = `${WD_SPARQL}?query=${encodeURIComponent(sparql)}&format=json`;
     const res = await fetch(url, {
       headers: {
         "User-Agent": WD_USER_AGENT,
@@ -210,7 +209,6 @@ export async function storeAwardSignals(
 ): Promise<number> {
   if (info.awards.length === 0) return 0;
 
-  const sb = createServerClient();
   let stored = 0;
 
   for (const award of info.awards) {
@@ -218,32 +216,36 @@ export async function storeAwardSignals(
     const value = scoreAward(award.awardLabel);
 
     // Check for existing signal
-    const { data: existing } = await sb
-      .from("quality_signals")
-      .select("id")
-      .eq("entity_id", entityId)
-      .eq("signal_type", "award")
-      .eq("source", "wikidata")
-      .filter("details->>award_id", "eq", award.awardId)
-      .maybeSingle();
+    const existing = await queryOne<{ id: string }>(
+      `SELECT id FROM musiqueos.quality_signals
+       WHERE entity_id = $1 AND signal_type = 'award' AND source = 'wikidata'
+         AND details->>'award_id' = $2`,
+      [entityId, award.awardId],
+    );
 
     if (existing) continue;
 
-    const { error } = await sb.from("quality_signals").insert({
-      entity_id: entityId,
-      signal_type: "award",
-      value,
-      source: "wikidata",
-      details: {
-        award_id: award.awardId,
-        award_label: award.awardLabel,
-        category: award.categoryLabel ?? null,
-        date: award.date ?? null,
-        wikidata_id: info.wikidataId,
-      },
-    } as never);
-
-    if (!error) stored++;
+    try {
+      await dbQuery(
+        `INSERT INTO musiqueos.quality_signals
+           (entity_id, signal_type, value, source, details)
+         VALUES ($1, 'award'::musiqueos.signal_type, $2, 'wikidata'::musiqueos.signal_source, $3)`,
+        [
+          entityId,
+          value,
+          JSON.stringify({
+            award_id: award.awardId,
+            award_label: award.awardLabel,
+            category: award.categoryLabel ?? null,
+            date: award.date ?? null,
+            wikidata_id: info.wikidataId,
+          }),
+        ],
+      );
+      stored++;
+    } catch {
+      // skip duplicates
+    }
   }
 
   return stored;
@@ -345,20 +347,16 @@ export async function fetchAndStoreWikidataSignals(
   }
 
   // 2. Update entity's external_ids with Wikidata
-  const sb = createServerClient();
-  const { data: entity } = (await sb
-    .from("entities")
-    .select("external_ids")
-    .eq("id", entityId)
-    .single()) as { data: { external_ids: Record<string, unknown> } | null };
+  const entity = await queryOne<{ external_ids: Record<string, unknown> }>(
+    `SELECT external_ids FROM musiqueos.entities WHERE id = $1`,
+    [entityId],
+  );
 
   if (entity && !entity.external_ids.wikidata) {
-    await sb
-      .from("entities")
-      .update({
-        external_ids: { ...entity.external_ids, wikidata: qid },
-      } as never)
-      .eq("id", entityId);
+    await dbQuery(
+      `UPDATE musiqueos.entities SET external_ids = $1 WHERE id = $2`,
+      [JSON.stringify({ ...entity.external_ids, wikidata: qid }), entityId],
+    );
   }
 
   // 3. Fetch artist info from Wikidata

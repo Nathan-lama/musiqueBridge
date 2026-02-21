@@ -124,8 +124,8 @@ export default function EdgePanel({ edge, entityNames, onClose, onEntityClick, o
   const label = TYPE_LABELS[edge.type] ?? edge.type;
 
   // Group evidence by work type for the detail view
-  const releases = detail?.evidence.filter((ev) => ev.work_type === "release") ?? [];
-  const recordings = detail?.evidence.filter((ev) => ev.work_type !== "release") ?? [];
+  const releases = detail?.evidence?.filter((ev) => ev.work_type === "release") ?? [];
+  const recordings = detail?.evidence?.filter((ev) => ev.work_type !== "release") ?? [];
 
   return (
     <div className="flex h-full flex-col overflow-hidden">
@@ -237,7 +237,7 @@ export default function EdgePanel({ edge, entityNames, onClose, onEntityClick, o
               </section>
             )}
 
-            {detail.evidence.length === 0 && (
+            {detail?.evidence?.length === 0 && (
               <p className="text-center text-sm text-zinc-600 py-4">
                 Aucune œuvre en commun trouvée.
               </p>

@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
-import { createServerClient } from "@/lib/supabase/server";
-import type { ExternalIds } from "@/lib/supabase/types";
+import { query } from "@/lib/db";
+import type { ExternalIds } from "@/lib/types/db";
 
 const MB_USER_AGENT =
   "MusicBridgeGraph/0.1.0 (https://github.com/music-bridge-graph)";
@@ -13,7 +13,7 @@ const MB_USER_AGENT =
  * Each result:
  *   id, name, type, score_final, external_links, country, start_year, source
  *
- * 1. Search local Supabase entities (pg_trgm ilike) with scores join
+ * 1. Search local entities (ILIKE) with scores join
  * 2. If fewer than 3 local results → also search MusicBrainz live
  *    and return external results tagged with `source: "musicbrainz"`
  *    so the UI can offer a one-click ingest.
@@ -21,62 +21,70 @@ const MB_USER_AGENT =
 export async function GET(request: NextRequest) {
   try {
     const { searchParams } = request.nextUrl;
-    const query = searchParams.get("q")?.trim();
+    const searchQuery = searchParams.get("q")?.trim();
     const limit = Math.min(parseInt(searchParams.get("limit") ?? "20", 10), 50);
 
-    if (!query || query.length < 2) {
+    if (!searchQuery || searchQuery.length < 2) {
       return NextResponse.json({ results: [] });
     }
 
-    const supabase = createServerClient();
-
     // ── 1. Local search with score join ─────────────────────
-    const { data: localData, error } = (await supabase
-      .from("entities")
-      .select("id, name, type, image_url, country, start_year, external_ids, entity_scores(score_final)")
-      .or(`name.ilike.%${query}%`)
-      .order("name")
-      .limit(limit)) as {
-      data: Array<{
-        id: string;
-        name: string;
-        type: string;
-        image_url: string | null;
-        country: string | null;
-        start_year: number | null;
-        external_ids: ExternalIds;
-        entity_scores: { score_final: number } | null;
-      }> | null;
-      error: { message: string } | null;
-    };
+    const localData = await query<{
+      id: string;
+      name: string;
+      type: string;
+      image_url: string | null;
+      country: string | null;
+      start_year: number | null;
+      external_ids: ExternalIds;
+      score_final: number | null;
+    }>(
+      `SELECT e.id, e.name, e.type, e.image_url, e.country, e.start_year,
+              e.external_ids, es.score_final
+       FROM musiqueos.entities e
+       LEFT JOIN musiqueos.entity_scores es ON es.entity_id = e.id
+       WHERE e.name ILIKE $1
+       ORDER BY e.name
+       LIMIT $2`,
+      [`%${searchQuery}%`, limit],
+    );
 
-    if (error) throw error;
-
-    const local = (localData ?? []).map((r) => ({
+    const local = localData.map((r) => ({
       id: r.id,
       name: r.name,
       type: r.type,
       image_url: r.image_url,
       country: r.country,
       start_year: r.start_year,
-      score_final: r.entity_scores?.score_final ?? 0,
+      score_final: r.score_final ?? 0,
       external_links: buildExternalLinks(r.external_ids),
       source: "local" as const,
+      mbid: r.external_ids?.musicbrainz?.toString() ?? undefined,
     }));
 
-    // ── 2. MusicBrainz fallback (if < 3 local results) ─────
+    // ── 2. Search local MusicBrainz DB (if < 3 local results) ─
     let external: ExternalResult[] = [];
 
     if (local.length < 3) {
       try {
-        external = await searchMusicBrainz(query, limit - local.length);
+        external = await searchLocalMusicBrainz(searchQuery, limit - local.length);
         // Deduplicate: remove MB results that already exist locally
         const localNames = new Set(local.map((l) => l.name.toLowerCase()));
         external = external.filter(
           (e) => !localNames.has(e.name.toLowerCase()),
         );
-      } catch {
-        // Non-blocking — if MB search fails we still return local results
+      } catch (err) {
+        console.warn("[search] Local MB search failed, trying remote:", err);
+        // Fallback to remote MusicBrainz API
+        try {
+          external = await searchMusicBrainz(searchQuery, limit - local.length);
+          const localNames = new Set(local.map((l) => l.name.toLowerCase()));
+          external = external.filter(
+            (e) => !localNames.has(e.name.toLowerCase()),
+          );
+        } catch {
+          // Non-blocking
+        }
       }
     }
 
@@ -107,7 +115,61 @@ function buildExternalLinks(ids: ExternalIds | null | undefined): Record<string,
   return links;
 }
 
-// ── MusicBrainz live search ─────────────────────────────────
+// ── Local MusicBrainz DB search ─────────────────────────────
+
+async function searchLocalMusicBrainz(
+  searchQuery: string,
+  limit: number,
+): Promise<ExternalResult[]> {
+  const rows = await query<{
+    gid: string;
+    name: string;
+    type: number | null;
+    country: string | null;
+    begin_date_year: number | null;
+    disambiguation: string | null;
+  }>(
+    `SELECT a.gid::text, a.name, a.type, iso.code as country,
+            a.begin_date_year, a.comment as disambiguation
+     FROM musicbrainz.artist a
+     LEFT JOIN musicbrainz.area ar ON a.area = ar.id
+     LEFT JOIN musicbrainz.iso_3166_1 iso ON ar.id = iso.area
+     WHERE a.name ILIKE $1
+        OR a.id IN (
+          SELECT aa.artist FROM musicbrainz.artist_alias aa WHERE aa.name ILIKE $1
+        )
+     ORDER BY a.name
+     LIMIT $2`,
+    [`%${searchQuery}%`, Math.min(limit, 10)],
+  );
+
+  return rows.map((r) => ({
+    id: `mb:${r.gid}`,
+    name: r.name,
+    type: mbTypeMap(r.type),
+    image_url: null,
+    country: r.country ?? null,
+    start_year: r.begin_date_year ?? null,
+    source: "musicbrainz" as const,
+    mbid: r.gid,
+    disambiguation: r.disambiguation ?? undefined,
+  }));
+}
+
+function mbTypeMap(t: number | null | string): string {
+  if (typeof t === "number") {
+    if (t === 2 || t === 5 || t === 6) return "group";
+    if (t === 1) return "person";
+    return "artist";
+  }
+  const lower = (t ?? "").toLowerCase();
+  if (lower === "group" || lower === "orchestra" || lower === "choir")
+    return "group";
+  if (lower === "person") return "person";
+  return "artist";
+}
+
+// ── MusicBrainz remote API search (fallback) ────────────────
 
 interface ExternalResult {
   id: string; // MBID
@@ -160,12 +222,4 @@ async function searchMusicBrainz(
   );
 
   return artists;
-}
-
-function mbTypeMap(t: string): string {
-  const lower = t.toLowerCase();
-  if (lower === "group" || lower === "orchestra" || lower === "choir")
-    return "group";
-  if (lower === "person") return "person";
-  return "artist";
 }

@@ -1,6 +1,6 @@
-import type { EntityType, EdgeType } from "@/lib/supabase/types";
+import type { EntityType, EdgeType } from "@/lib/types/db";
 
-export { type EntityType, type EdgeType } from "@/lib/supabase/types";
+export { type EntityType, type EdgeType } from "@/lib/types/db";
 
 // Re-export for convenience
 export type {
@@ -12,4 +12,4 @@ export type {
   EntityScoreRow,
   EvidenceItem,
   ExternalIds,
-} from "@/lib/supabase/types";
+} from "@/lib/types/db";

@@ -3,7 +3,7 @@ import { buildGraph } from "@/lib/graph/build-graph";
 import { buildSeedGraph } from "@/lib/graph/build-seed-graph";
 import type { FilterState } from "@/lib/types/filters";
 import { DEFAULT_FILTERS, ALL_EDGE_TYPES } from "@/lib/types/filters";
-import type { EdgeType } from "@/lib/supabase/types";
+import type { EdgeType } from "@/lib/types/db";
 
 /**
  * GET /api/graph

@@ -17,8 +17,7 @@
  *     research output" — inspiration for volume-vs-quality tradeoff
  */
 
-import { createServerClient } from "@/lib/supabase/server";
-import type { QualitySignalRow } from "@/lib/supabase/types";
+import { query } from "@/lib/db";
 
 // ── Types ───────────────────────────────────────────────────
 
@@ -47,15 +46,13 @@ async function computeAwardsScore(entityId: string): Promise<{
   awardCount: number;
   topAwardCount: number;
 }> {
-  const sb = createServerClient();
+  const signals = await query<{ value: number; details: Record<string, unknown> }>(
+    `SELECT value, details FROM musiqueos.quality_signals
+     WHERE entity_id = $1 AND signal_type = 'award'`,
+    [entityId],
+  );
 
-  const { data: signals } = (await sb
-    .from("quality_signals")
-    .select("value, details")
-    .eq("entity_id", entityId)
-    .eq("signal_type", "award")) as { data: Array<{ value: number; details: Record<string, unknown> }> | null };
-
-  if (!signals || signals.length === 0) {
+  if (signals.length === 0) {
     return { score: 0, awardCount: 0, topAwardCount: 0 };
   }
 
@@ -90,45 +87,31 @@ async function computeDiscographicConsistency(entityId: string): Promise<{
   totalReleases: number;
   releasesWithMultipleCredits: number;
 }> {
-  const sb = createServerClient();
-
   // Get all works this entity is credited on
-  const { data: credits } = (await sb
-    .from("credits")
-    .select("work_id")
-    .eq("entity_id", entityId)) as { data: Array<{ work_id: string }> | null };
+  const credits = await query<{ work_id: string }>(
+    `SELECT DISTINCT work_id FROM musiqueos.credits WHERE entity_id = $1`,
+    [entityId],
+  );
 
-  if (!credits || credits.length === 0) {
+  if (credits.length === 0) {
     return { score: 0, totalReleases: 0, releasesWithMultipleCredits: 0 };
   }
 
-  const uniqueWorkIds = [...new Set(credits.map((c) => c.work_id))];
+  const uniqueWorkIds = credits.map((c) => c.work_id);
   const totalReleases = uniqueWorkIds.length;
 
   // Count works that have multiple credited entities (collaboration works)
-  // Batch query: count credits per work
-  let multiCreditCount = 0;
-
-  // Process in batches of 50 to avoid query size limits
-  for (let i = 0; i < uniqueWorkIds.length; i += 50) {
-    const batch = uniqueWorkIds.slice(i, i + 50);
-    const { data: workCredits } = (await sb
-      .from("credits")
-      .select("work_id, entity_id")
-      .in("work_id", batch)) as { data: Array<{ work_id: string; entity_id: string }> | null };
-
-    if (workCredits) {
-      const byWork = new Map<string, Set<string>>();
-      for (const wc of workCredits) {
-        const s = byWork.get(wc.work_id) ?? new Set();
-        s.add(wc.entity_id);
-        byWork.set(wc.work_id, s);
-      }
-      for (const [, entities] of byWork) {
-        if (entities.size >= 2) multiCreditCount++;
-      }
-    }
-  }
+  // Single SQL query instead of batching
+  const multiRows = await query<{ cnt: string }>(
+    `SELECT COUNT(*) AS cnt FROM (
+       SELECT work_id FROM musiqueos.credits
+       WHERE work_id = ANY($1)
+       GROUP BY work_id
+       HAVING COUNT(DISTINCT entity_id) >= 2
+     ) sub`,
+    [uniqueWorkIds],
+  );
+  const multiCreditCount = parseInt(multiRows[0]?.cnt ?? "0", 10);
 
   // Score: ratio of multi-credit works, plus volume with diminishing returns.
   // sqrt scaling: 100 releases → 0.50, 400 → 1.0 — much harder to saturate.
@@ -166,41 +149,34 @@ async function computeOriginalityEntropy(entityId: string): Promise<{
   distinctRoles: number;
   distinctDecades: number;
 }> {
-  const sb = createServerClient();
-
   // Get role distribution
-  const { data: credits } = (await sb
-    .from("credits")
-    .select("role")
-    .eq("entity_id", entityId)) as { data: Array<{ role: string }> | null };
+  const credits = await query<{ role: string }>(
+    `SELECT role FROM musiqueos.credits WHERE entity_id = $1`,
+    [entityId],
+  );
 
   // Get edges for decade distribution
-  const { data: edges } = (await sb
-    .from("edges")
-    .select("edge_type, first_year, last_year")
-    .or(`source_entity_id.eq.${entityId},target_entity_id.eq.${entityId}`)) as {
-    data: Array<{ edge_type: string; first_year: number | null; last_year: number | null }> | null;
-  };
+  const edges = await query<{ edge_type: string; first_year: number | null; last_year: number | null }>(
+    `SELECT edge_type, first_year, last_year FROM musiqueos.edges
+     WHERE source_entity_id = $1 OR target_entity_id = $1`,
+    [entityId],
+  );
 
   // Role entropy
   const roleCounts = new Map<string, number>();
-  if (credits) {
-    for (const c of credits) {
-      roleCounts.set(c.role, (roleCounts.get(c.role) ?? 0) + 1);
-    }
+  for (const c of credits) {
+    roleCounts.set(c.role, (roleCounts.get(c.role) ?? 0) + 1);
   }
   const roleEntropy = shannonEntropy(roleCounts);
   const maxRoleEntropy = Math.log2(Math.max(roleCounts.size, 1));
 
   // Decade entropy from edges
   const decadeCounts = new Map<string, number>();
-  if (edges) {
-    for (const e of edges) {
-      const years = [e.first_year, e.last_year].filter((y): y is number => y !== null);
-      for (const y of years) {
-        const decade = `${Math.floor(y / 10) * 10}s`;
-        decadeCounts.set(decade, (decadeCounts.get(decade) ?? 0) + 1);
-      }
+  for (const e of edges) {
+    const years = [e.first_year, e.last_year].filter((y): y is number => y !== null);
+    for (const y of years) {
+      const decade = `${Math.floor(y / 10) * 10}s`;
+      decadeCounts.set(decade, (decadeCounts.get(decade) ?? 0) + 1);
     }
   }
   const decadeEntropy = shannonEntropy(decadeCounts);
@@ -208,10 +184,8 @@ async function computeOriginalityEntropy(entityId: string): Promise<{
 
   // Edge type entropy
   const edgeTypeCounts = new Map<string, number>();
-  if (edges) {
-    for (const e of edges) {
-      edgeTypeCounts.set(e.edge_type, (edgeTypeCounts.get(e.edge_type) ?? 0) + 1);
-    }
+  for (const e of edges) {
+    edgeTypeCounts.set(e.edge_type, (edgeTypeCounts.get(e.edge_type) ?? 0) + 1);
   }
   const edgeEntropy = shannonEntropy(edgeTypeCounts);
   const maxEdgeEntropy = Math.log2(Math.max(edgeTypeCounts.size, 1));
@@ -257,20 +231,13 @@ async function computeCriticalAcclaim(entityId: string): Promise<{
   score: number;
   signalCount: number;
 }> {
-  const sb = createServerClient();
+  const signals = await query<{ signal_type: string; value: number }>(
+    `SELECT signal_type, value FROM musiqueos.quality_signals
+     WHERE entity_id = $1 AND signal_type = ANY($2)`,
+    [entityId, ["critical_acclaim", "innovation", "genre_defining", "cultural_impact"]],
+  );
 
-  const { data: signals } = (await sb
-    .from("quality_signals")
-    .select("signal_type, value")
-    .eq("entity_id", entityId)
-    .in("signal_type", [
-      "critical_acclaim",
-      "innovation",
-      "genre_defining",
-      "cultural_impact",
-    ])) as { data: Array<{ signal_type: string; value: number }> | null };
-
-  if (!signals || signals.length === 0) {
+  if (signals.length === 0) {
     return { score: 0, signalCount: 0 };
   }
 
@@ -311,40 +278,18 @@ async function computePeerRecognition(entityId: string): Promise<{
   score: number;
   peerHighQualityCount: number;
 }> {
-  const sb = createServerClient();
+  // Find peer entities via shared credits — single efficient SQL query
+  const peerScores = await query<{ score_final: number }>(
+    `SELECT DISTINCT es.score_final
+     FROM musiqueos.credits c1
+     JOIN musiqueos.credits c2 ON c1.work_id = c2.work_id AND c2.entity_id != $1
+     JOIN musiqueos.entity_scores es ON es.entity_id = c2.entity_id
+     WHERE c1.entity_id = $1
+     LIMIT 50`,
+    [entityId],
+  );
 
-  // Find entities that share credits with this entity
-  const { data: myCredits } = (await sb
-    .from("credits")
-    .select("work_id")
-    .eq("entity_id", entityId)) as { data: Array<{ work_id: string }> | null };
-
-  if (!myCredits || myCredits.length === 0) {
-    return { score: 0, peerHighQualityCount: 0 };
-  }
-
-  const workIds = [...new Set(myCredits.map((c) => c.work_id))];
-
-  // Find co-credited entities (limit to 100 works for performance)
-  const { data: coCredits } = (await sb
-    .from("credits")
-    .select("entity_id")
-    .in("work_id", workIds.slice(0, 100))
-    .neq("entity_id", entityId)) as { data: Array<{ entity_id: string }> | null };
-
-  if (!coCredits || coCredits.length === 0) {
-    return { score: 0, peerHighQualityCount: 0 };
-  }
-
-  const peerIds = [...new Set(coCredits.map((c) => c.entity_id))];
-
-  // Fetch their scores
-  const { data: peerScores } = (await sb
-    .from("entity_scores")
-    .select("score_final")
-    .in("entity_id", peerIds.slice(0, 50))) as { data: Array<{ score_final: number }> | null };
-
-  if (!peerScores || peerScores.length === 0) {
+  if (peerScores.length === 0) {
     return { score: 0.1, peerHighQualityCount: 0 };
   }
 

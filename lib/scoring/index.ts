@@ -18,8 +18,8 @@
  * who accumulate more awards / critical signals.
  */
 
-import { createServerClient } from "@/lib/supabase/server";
-import type { EntityRow, EntityScoreRow, ExternalIds } from "@/lib/supabase/types";
+import { query, queryOne } from "@/lib/db";
+import type { EntityRow, ExternalIds } from "@/lib/types/db";
 import {
   computeInfluenceScores,
   influenceFromBreakdown,
@@ -82,13 +82,12 @@ async function isProducerProfile(entity: EntityRow): Promise<boolean> {
   if (entity.type === "producer") return true;
 
   // Check credit distribution
-  const sb = createServerClient();
-  const { data: credits } = (await sb
-    .from("credits")
-    .select("role")
-    .eq("entity_id", entity.id)) as { data: Array<{ role: string }> | null };
+  const credits = await query<{ role: string }>(
+    'SELECT role FROM musiqueos.credits WHERE entity_id = $1',
+    [entity.id],
+  );
 
-  if (!credits || credits.length === 0) return false;
+  if (credits.length === 0) return false;
 
   const producerRoles = credits.filter((c) =>
     ["producer", "co_producer", "executive_producer", "mixing", "mastering"].includes(c.role),
@@ -111,21 +110,17 @@ export async function computeAndStoreScores(
   entityIds?: string[],
   skipWikidata = false,
 ): Promise<ScoringResult[]> {
-  const sb = createServerClient();
-
   // 1. Determine which entities to score
   let entities: EntityRow[];
   if (entityIds && entityIds.length > 0) {
-    const { data } = (await sb
-      .from("entities")
-      .select("*")
-      .in("id", entityIds)) as { data: EntityRow[] | null };
-    entities = data ?? [];
+    entities = await query<EntityRow>(
+      'SELECT * FROM musiqueos.entities WHERE id = ANY($1)',
+      [entityIds],
+    );
   } else {
-    const { data } = (await sb
-      .from("entities")
-      .select("*")) as { data: EntityRow[] | null };
-    entities = data ?? [];
+    entities = await query<EntityRow>(
+      'SELECT * FROM musiqueos.entities',
+    );
   }
 
   if (entities.length === 0) return [];
@@ -207,17 +202,23 @@ export async function computeAndStoreScores(
         const clampedFinal = Math.round(Math.min(Math.max(scoreFinal, 0), 1) * 1000) / 1000;
 
         // Store in entity_scores
-        await sb.from("entity_scores").upsert(
-          {
-            entity_id: entity.id,
-            score_quality: Math.round(qualityScore * 1000) / 1000,
-            score_influence: Math.round(influenceScore * 1000) / 1000,
-            score_centrality: Math.round(centralityScore * 1000) / 1000,
-            score_user: 0,
-            score_final: clampedFinal,
-            computed_at: new Date().toISOString(),
-          } as never,
-          { onConflict: "entity_id" },
+        await query(
+          `INSERT INTO musiqueos.entity_scores
+             (entity_id, score_quality, score_influence, score_centrality, score_user, score_final, computed_at)
+           VALUES ($1, $2, $3, $4, 0, $5, NOW())
+           ON CONFLICT (entity_id) DO UPDATE SET
+             score_quality   = EXCLUDED.score_quality,
+             score_influence = EXCLUDED.score_influence,
+             score_centrality= EXCLUDED.score_centrality,
+             score_final     = EXCLUDED.score_final,
+             computed_at     = EXCLUDED.computed_at`,
+          [
+            entity.id,
+            Math.round(qualityScore * 1000) / 1000,
+            Math.round(influenceScore * 1000) / 1000,
+            Math.round(centralityScore * 1000) / 1000,
+            clampedFinal,
+          ],
         );
 
         // Store quality + influence breakdowns as quality_signals for traceability
@@ -281,80 +282,37 @@ async function storeBreakdownSignals(
   quality: QualityBreakdown,
   influence?: InfluenceBreakdown,
 ): Promise<void> {
-  const sb = createServerClient();
-
-  // Store influence score as a computed signal
+  // Store influence score as a computed signal (upsert)
   if (influence) {
-    const { data: existing } = (await sb
-      .from("quality_signals")
-      .select("id")
-      .eq("entity_id", entityId)
-      .eq("signal_type", "influence_score")
-      .eq("source", "computed")
-      .maybeSingle()) as { data: { id: string } | null };
-
-    if (existing) {
-      await sb
-        .from("quality_signals")
-        .update({
-          value: influenceFromBreakdown(influence),
-          details: {
-            pagerank: influence.pagerank,
-            betweenness: influence.betweenness,
-            diversity: influence.collaborationDiversity,
-            longevity: influence.longevity,
-            role_impact: influence.roleImpact,
-            indirect: influence.indirectImpact,
-            ...influence.raw,
-          },
-        } as never)
-        .eq("id", existing.id);
-    } else {
-      await sb.from("quality_signals").insert({
-        entity_id: entityId,
-        signal_type: "influence_score",
-        value: influenceFromBreakdown(influence),
-        source: "computed",
-        details: {
-          pagerank: influence.pagerank,
-          betweenness: influence.betweenness,
-          diversity: influence.collaborationDiversity,
-          longevity: influence.longevity,
-          role_impact: influence.roleImpact,
-          indirect: influence.indirectImpact,
-          ...influence.raw,
-        },
-      } as never);
-    }
+    const influenceDetails = {
+      pagerank: influence.pagerank,
+      betweenness: influence.betweenness,
+      diversity: influence.collaborationDiversity,
+      longevity: influence.longevity,
+      role_impact: influence.roleImpact,
+      indirect: influence.indirectImpact,
+      ...influence.raw,
+    };
+    await query(
+      `INSERT INTO musiqueos.quality_signals (entity_id, signal_type, value, source, details)
+       VALUES ($1, 'influence_score'::musiqueos.signal_type, $2, 'computed'::musiqueos.signal_source, $3)
+       ON CONFLICT (entity_id, signal_type, source) DO UPDATE SET
+         value   = EXCLUDED.value,
+         details = EXCLUDED.details`,
+      [entityId, influenceFromBreakdown(influence), JSON.stringify(influenceDetails)],
+    );
   }
 
-  // Store longevity signal
+  // Store longevity signal (upsert)
   if (influence && influence.raw.activeSpanYears > 0) {
-    const { data: existing } = (await sb
-      .from("quality_signals")
-      .select("id")
-      .eq("entity_id", entityId)
-      .eq("signal_type", "longevity")
-      .eq("source", "computed")
-      .maybeSingle()) as { data: { id: string } | null };
-
-    if (existing) {
-      await sb
-        .from("quality_signals")
-        .update({
-          value: influence.longevity,
-          details: { span_years: influence.raw.activeSpanYears },
-        } as never)
-        .eq("id", existing.id);
-    } else {
-      await sb.from("quality_signals").insert({
-        entity_id: entityId,
-        signal_type: "longevity",
-        value: influence.longevity,
-        source: "computed",
-        details: { span_years: influence.raw.activeSpanYears },
-      } as never);
-    }
+    await query(
+      `INSERT INTO musiqueos.quality_signals (entity_id, signal_type, value, source, details)
+       VALUES ($1, 'longevity'::musiqueos.signal_type, $2, 'computed'::musiqueos.signal_source, $3)
+       ON CONFLICT (entity_id, signal_type, source) DO UPDATE SET
+         value   = EXCLUDED.value,
+         details = EXCLUDED.details`,
+      [entityId, influence.longevity, JSON.stringify({ span_years: influence.raw.activeSpanYears })],
+    );
   }
 }
 

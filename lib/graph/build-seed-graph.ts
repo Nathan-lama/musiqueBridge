@@ -1,20 +1,12 @@
 /**
- * Seed-based graph builder — CTE graph traversal.
+ * Seed-based graph builder — BFS from one entity.
  *
  * GET /api/graph?seed=<entity_id>&depth=2&max=800&minWeight=0.15&types=...
- *
- * Uses recursive CTE-style logic:
- *   1. Start from seed entity
- *   2. Walk edges up to `depth` hops, filtering by minWeight + types
- *   3. Cap at `max` nodes (ordered by score_final desc)
- *   4. Return compact JSON: nodes + edges
  */
 
-import { createServerClient } from "@/lib/supabase/server";
-import type { EdgeType, ExternalIds } from "@/lib/supabase/types";
+import { query } from "@/lib/db";
+import type { EdgeType, ExternalIds } from "@/lib/types/db";
 import { computeNodeSize } from "@/lib/graph/scoring";
-
-// ── Types ───────────────────────────────────────────────────
 
 export interface SeedGraphParams {
   seed: string;
@@ -46,99 +38,68 @@ interface SeedGraphData {
   edges: SeedEdge[];
 }
 
-// ── Main builder ────────────────────────────────────────────
-
 export async function buildSeedGraph(params: SeedGraphParams): Promise<SeedGraphData> {
   const { seed, depth, max, minWeight, types } = params;
-  const sb = createServerClient();
 
-  // ── Step 1: BFS traversal to discover reachable entity IDs ──
-  const visited = new Set<string>();
-  let frontier = new Set<string>([seed]);
+  // ── BFS via recursive CTE ──────────────────────────────────
+  const typeFilter = types.length > 0
+    ? `AND e.edge_type = ANY($3::musiqueos.edge_type[])`
+    : "";
 
-  for (let d = 0; d < depth && frontier.size > 0; d++) {
-    // Fetch edges touching the current frontier
-    const frontierIds = Array.from(frontier);
-    for (const fid of frontierIds) visited.add(fid);
+  const bfsRows = await query<{ entity_id: string; hop: number }>(`
+    WITH RECURSIVE bfs AS (
+      SELECT $1::uuid AS entity_id, 0 AS hop
+      UNION
+      SELECT
+        CASE WHEN e.source_entity_id = bfs.entity_id
+             THEN e.target_entity_id
+             ELSE e.source_entity_id END AS entity_id,
+        bfs.hop + 1 AS hop
+      FROM bfs
+      JOIN musiqueos.edges e ON (e.source_entity_id = bfs.entity_id OR e.target_entity_id = bfs.entity_id)
+      WHERE bfs.hop < $2
+        AND e.weight >= ${minWeight}
+        ${typeFilter}
+    )
+    SELECT DISTINCT entity_id, MIN(hop) AS hop FROM bfs GROUP BY entity_id
+  `, types.length > 0 ? [seed, depth, types] : [seed, depth]);
 
-    let query = sb
-      .from("edges")
-      .select("id, source_entity_id, target_entity_id, edge_type, weight")
-      .gte("weight", minWeight);
+  if (bfsRows.length === 0) return { nodes: [], edges: [] };
 
-    // Edge type filter
-    if (types.length > 0) {
-      query = query.in("edge_type", types);
-    }
+  const entityIds = bfsRows.map((r) => r.entity_id);
 
-    // Edges where either source or target is in the frontier
-    query = query.or(
-      frontierIds.map((id) => `source_entity_id.eq.${id}`).join(",") +
-        "," +
-        frontierIds.map((id) => `target_entity_id.eq.${id}`).join(","),
-    );
+  // ── Fetch entities + scores ────────────────────────────────
+  const entities = await query<{
+    id: string;
+    name: string;
+    type: string;
+    external_ids: ExternalIds;
+    score_quality: number | null;
+    score_influence: number | null;
+    score_centrality: number | null;
+    score_final: number | null;
+  }>(`
+    SELECT e.id, e.name, e.type::text, e.external_ids,
+           es.score_quality, es.score_influence, es.score_centrality, es.score_final
+    FROM musiqueos.entities e
+    LEFT JOIN musiqueos.entity_scores es ON es.entity_id = e.id
+    WHERE e.id = ANY($1::uuid[])
+  `, [entityIds]);
 
-    const { data: edgeRows } = (await query) as {
-      data: Array<{
-        id: string;
-        source_entity_id: string;
-        target_entity_id: string;
-        edge_type: EdgeType;
-        weight: number;
-      }> | null;
-    };
+  // Sort by score_final desc, cap at max, always include seed
+  entities.sort((a, b) => (b.score_final ?? 0) - (a.score_final ?? 0));
 
-    // Discover next frontier
-    const nextFrontier = new Set<string>();
-    for (const e of edgeRows ?? []) {
-      if (!visited.has(e.source_entity_id)) nextFrontier.add(e.source_entity_id);
-      if (!visited.has(e.target_entity_id)) nextFrontier.add(e.target_entity_id);
-    }
-
-    frontier = nextFrontier;
-
-    // Early exit if we have enough nodes
-    if (visited.size + frontier.size > max * 1.5) break;
-  }
-
-  // Add remaining frontier to visited
-  for (const fid of frontier) visited.add(fid);
-
-  if (visited.size === 0) {
-    return { nodes: [], edges: [] };
-  }
-
-  // ── Step 2: Fetch entities + scores for discovered IDs ────
-  const entityIds = Array.from(visited);
-
-  // Supabase .in() has a limit; batch in chunks of 200
-  const allEntities: EntityWithScore[] = [];
-  for (let i = 0; i < entityIds.length; i += 200) {
-    const chunk = entityIds.slice(i, i + 200);
-    const { data } = (await sb
-      .from("entities")
-      .select("id, name, type, external_ids, entity_scores(score_quality, score_influence, score_centrality, score_final)")
-      .in("id", chunk)) as { data: EntityWithScore[] | null };
-    if (data) allEntities.push(...data);
-  }
-
-  // Sort by score_final desc and cap at `max`
-  allEntities.sort(
-    (a, b) =>
-      (b.entity_scores?.score_final ?? 0) - (a.entity_scores?.score_final ?? 0),
-  );
-
-  // Always include the seed even if its score is low
-  const seedIdx = allEntities.findIndex((e) => e.id === seed);
-  const capped: EntityWithScore[] = [];
+  const capped: typeof entities = [];
   const cappedIds = new Set<string>();
 
-  if (seedIdx >= 0) {
-    capped.push(allEntities[seedIdx]);
+  // Ensure seed is included
+  const seedEntity = entities.find((e) => e.id === seed);
+  if (seedEntity) {
+    capped.push(seedEntity);
     cappedIds.add(seed);
   }
 
-  for (const e of allEntities) {
+  for (const e of entities) {
     if (capped.length >= max) break;
     if (!cappedIds.has(e.id)) {
       capped.push(e);
@@ -146,92 +107,49 @@ export async function buildSeedGraph(params: SeedGraphParams): Promise<SeedGraph
     }
   }
 
-  // ── Step 3: Build nodes ───────────────────────────────────
+  // ── Build nodes ────────────────────────────────────────────
   const nodes: SeedNode[] = capped.map((e) => {
-    const scores = e.entity_scores;
     const subScores = {
-      quality: scores?.score_quality ?? 0,
-      influence: scores?.score_influence ?? 0,
-      centrality: scores?.score_centrality ?? 0,
+      quality: e.score_quality ?? 0,
+      influence: e.score_influence ?? 0,
+      centrality: e.score_centrality ?? 0,
     };
     return {
       id: e.id,
       type: e.type,
       label: e.name,
       size: computeNodeSize(subScores, e.type),
-      score_final: scores?.score_final ?? 0,
+      score_final: e.score_final ?? 0,
       external_links: buildExternalLinks(e.external_ids),
     };
   });
 
-  // ── Step 4: Fetch edges between capped nodes ──────────────
-  let edgesQuery = sb
-    .from("edges")
-    .select("id, source_entity_id, target_entity_id, edge_type, weight")
-    .gte("weight", minWeight);
+  // ── Fetch edges between capped nodes ───────────────────────
+  const cappedArray = [...cappedIds];
+  const edgeRows = await query<{
+    id: string;
+    source_entity_id: string;
+    target_entity_id: string;
+    edge_type: string;
+    weight: number;
+  }>(`
+    SELECT id, source_entity_id, target_entity_id, edge_type::text, weight
+    FROM musiqueos.edges
+    WHERE source_entity_id = ANY($1::uuid[])
+      AND target_entity_id = ANY($1::uuid[])
+      AND weight >= $2
+      ${types.length > 0 ? `AND edge_type = ANY($3::musiqueos.edge_type[])` : ""}
+  `, types.length > 0 ? [cappedArray, minWeight, types] : [cappedArray, minWeight]);
 
-  if (types.length > 0) {
-    edgesQuery = edgesQuery.in("edge_type", types);
-  }
-
-  // Fetch all edges; filter to only those within capped node set in-memory
-  // (more efficient than a massive OR clause)
-  const allEdges: RawEdge[] = [];
-  for (let i = 0; i < entityIds.length; i += 200) {
-    const chunk = entityIds.slice(i, i + 200);
-    let q = sb
-      .from("edges")
-      .select("id, source_entity_id, target_entity_id, edge_type, weight")
-      .gte("weight", minWeight);
-    if (types.length > 0) q = q.in("edge_type", types);
-    q = q.or(
-      chunk.map((id) => `source_entity_id.eq.${id}`).join(","),
-    );
-    const { data } = (await q) as { data: RawEdge[] | null };
-    if (data) allEdges.push(...data);
-  }
-
-  // Deduplicate edges (could appear from multiple chunks)
-  const seenEdgeIds = new Set<string>();
-  const edges: SeedEdge[] = [];
-
-  for (const e of allEdges) {
-    if (seenEdgeIds.has(e.id)) continue;
-    if (!cappedIds.has(e.source_entity_id) || !cappedIds.has(e.target_entity_id)) continue;
-    seenEdgeIds.add(e.id);
-    edges.push({
-      id: e.id,
-      source: e.source_entity_id,
-      target: e.target_entity_id,
-      type: e.edge_type,
-      weight: e.weight,
-    });
-  }
+  const edges: SeedEdge[] = edgeRows.map((e) => ({
+    id: e.id,
+    source: e.source_entity_id,
+    target: e.target_entity_id,
+    type: e.edge_type as EdgeType,
+    weight: e.weight,
+  }));
 
   return { nodes, edges };
-}
-
-// ── Private types ───────────────────────────────────────────
-
-interface EntityWithScore {
-  id: string;
-  name: string;
-  type: string;
-  external_ids: ExternalIds;
-  entity_scores: {
-    score_quality: number;
-    score_influence: number;
-    score_centrality: number;
-    score_final: number;
-  } | null;
-}
-
-interface RawEdge {
-  id: string;
-  source_entity_id: string;
-  target_entity_id: string;
-  edge_type: EdgeType;
-  weight: number;
 }
 
 function buildExternalLinks(ids: ExternalIds | null | undefined): Record<string, string> {

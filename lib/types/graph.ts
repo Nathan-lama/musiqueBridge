@@ -1,4 +1,4 @@
-import type { EdgeType } from "@/lib/supabase/types";
+import type { EdgeType } from "@/lib/types/db";
 
 // ── Graph node (rendered in canvas) ────────────────────────
 

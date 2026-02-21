@@ -1,6 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { createServerClient } from "@/lib/supabase/server";
-import type { WorkRow, CreditRow } from "@/lib/supabase/types";
+import { query, queryOne } from "@/lib/db";
 
 /**
  * GET /api/work/[id]
@@ -17,52 +16,48 @@ export async function GET(
 ) {
   try {
     const { id } = await params;
-    const supabase = createServerClient();
 
     // ── Fetch work ────────────────────────────────────────────
-    const { data: rawWork, error: workError } = await supabase
-      .from("works")
-      .select("*")
-      .eq("id", id)
-      .single();
+    const work = await queryOne<WorkRow>(
+      'SELECT * FROM musiqueos.works WHERE id = $1',
+      [id],
+    );
 
-    if (workError || !rawWork) {
+    if (!work) {
       return NextResponse.json({ error: "Work not found" }, { status: 404 });
     }
 
-    const work = rawWork as unknown as WorkRow;
-
     // ── All credits on this work ──────────────────────────────
-    const { data: rawCredits } = await supabase
-      .from("credits")
-      .select("id, role, source, confidence, entity_id, entities(id, name, type, image_url, country)")
-      .eq("work_id", id)
-      .order("role", { ascending: true }) as { data: CreditJoined[] | null };
+    const rawCredits = await query<CreditJoined>(
+      `SELECT c.id, c.role, c.source, c.confidence, c.entity_id,
+              e.id AS e_id, e.name AS e_name, e.type AS e_type,
+              e.image_url AS e_image_url, e.country AS e_country
+       FROM musiqueos.credits c
+       LEFT JOIN musiqueos.entities e ON e.id = c.entity_id
+       WHERE c.work_id = $1
+       ORDER BY c.role`,
+      [id],
+    );
 
-    const credits = (rawCredits ?? []).map((c) => {
-      return {
-        creditId: c.id,
-        role: c.role,
-        source: c.source,
-        confidence: c.confidence,
-        entityId: c.entities?.id ?? c.entity_id,
-        entityName: c.entities?.name ?? "?",
-        entityType: c.entities?.type ?? "artist",
-        entityImage: c.entities?.image_url ?? null,
-        entityCountry: c.entities?.country ?? null,
-      };
-    });
+    const credits = rawCredits.map((c) => ({
+      creditId: c.id,
+      role: c.role,
+      source: c.source,
+      confidence: c.confidence,
+      entityId: c.e_id ?? c.entity_id,
+      entityName: c.e_name ?? "?",
+      entityType: c.e_type ?? "artist",
+      entityImage: c.e_image_url ?? null,
+      entityCountry: c.e_country ?? null,
+    }));
 
     // ── Parent release (if this is a recording) ───────────────
     let parentRelease: ParentRelease | null = null;
     if (work.parent_id) {
-      const { data: rawParent } = await supabase
-        .from("works")
-        .select("id, title, type, date, image_url")
-        .eq("id", work.parent_id)
-        .single();
-
-      const parent = rawParent as unknown as { id: string; title: string; type: string; date: string | null; image_url: string | null } | null;
+      const parent = await queryOne<{ id: string; title: string; type: string; date: string | null; image_url: string | null }>(
+        'SELECT id, title, type, date, image_url FROM musiqueos.works WHERE id = $1',
+        [work.parent_id],
+      );
       if (parent) {
         parentRelease = {
           id: parent.id,
@@ -77,19 +72,13 @@ export async function GET(
     // ── Child recordings (if this is a release) ───────────────
     let children: ChildRecording[] = [];
     if (work.type === "release") {
-      const { data: kids } = await supabase
-        .from("works")
-        .select("id, title, date")
-        .eq("parent_id", id)
-        .eq("type", "recording")
-        .order("date", { ascending: true })
-        .limit(100) as { data: { id: string; title: string; date: string | null }[] | null };
-
-      children = (kids ?? []).map((k) => ({
-        id: k.id,
-        title: k.title,
-        date: k.date,
-      }));
+      children = await query<ChildRecording>(
+        `SELECT id, title, date FROM musiqueos.works
+         WHERE parent_id = $1 AND type = 'recording'
+         ORDER BY date ASC
+         LIMIT 100`,
+        [id],
+      );
     }
 
     // ── Build external links ──────────────────────────────────
@@ -144,17 +133,25 @@ interface ChildRecording {
   date: string | null;
 }
 
+interface WorkRow {
+  id: string;
+  type: string;
+  title: string;
+  date: string | null;
+  parent_id: string | null;
+  image_url: string | null;
+  external_ids: Record<string, string | number | undefined> | null;
+}
+
 interface CreditJoined {
   id: string;
   role: string;
   source: string;
   confidence: number;
   entity_id: string;
-  entities: {
-    id: string;
-    name: string;
-    type: string;
-    image_url: string | null;
-    country: string | null;
-  } | null;
+  e_id: string | null;
+  e_name: string | null;
+  e_type: string | null;
+  e_image_url: string | null;
+  e_country: string | null;
 }

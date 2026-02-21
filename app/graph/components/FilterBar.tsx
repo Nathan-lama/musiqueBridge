@@ -1,7 +1,7 @@
 "use client";
 
 import type { FilterState } from "@/lib/types/filters";
-import type { EdgeType } from "@/lib/supabase/types";
+import type { EdgeType } from "@/lib/types/db";
 import { ALL_EDGE_TYPES } from "@/lib/types/filters";
 
 interface FilterBarProps {

@@ -9,13 +9,7 @@
  */
 
 import { NextRequest, NextResponse } from "next/server";
-import { createServerClient } from "@/lib/supabase/server";
-import type {
-  EdgeRow,
-  EntityRow,
-  EntityScoreRow,
-  WorkRow,
-} from "@/lib/supabase/types";
+import { query, queryOne } from "@/lib/db";
 
 interface EvidenceDetail {
   work_id: string;
@@ -40,75 +34,59 @@ export async function GET(request: NextRequest) {
       );
     }
 
-    const sb = createServerClient();
-
     // ── 1. Fetch the edge ───────────────────────────────────
-    const { data: edgeData, error: edgeError } = (await sb
-      .from("edges")
-      .select("*")
-      .eq("id", edgeId)
-      .maybeSingle()) as { data: EdgeRow | null; error: { message: string } | null };
+    const edgeData = await queryOne<{
+      id: string;
+      source_entity_id: string;
+      target_entity_id: string;
+      edge_type: string;
+      weight: number;
+      first_year: number | null;
+      last_year: number | null;
+    }>('SELECT * FROM musiqueos.edges WHERE id = $1', [edgeId]);
 
-    if (edgeError) throw new Error(edgeError.message);
     if (!edgeData) {
       return NextResponse.json({ error: "Edge not found." }, { status: 404 });
     }
 
     // ── 2. Fetch both entities + their scores ───────────────
-    const { data: entities } = (await sb
-      .from("entities")
-      .select("*, entity_scores(*)")
-      .in("id", [edgeData.source_entity_id, edgeData.target_entity_id])) as {
-      data: Array<EntityRow & { entity_scores: EntityScoreRow | null }> | null;
-    };
+    const entities = await query<{
+      id: string;
+      name: string;
+      type: string;
+      score_final: number | null;
+    }>(
+      `SELECT e.id, e.name, e.type, es.score_final
+       FROM musiqueos.entities e
+       LEFT JOIN musiqueos.entity_scores es ON es.entity_id = e.id
+       WHERE e.id = ANY($1)`,
+      [[edgeData.source_entity_id, edgeData.target_entity_id]],
+    );
 
-    const sourceEntity = entities?.find((e) => e.id === edgeData.source_entity_id);
-    const targetEntity = entities?.find((e) => e.id === edgeData.target_entity_id);
+    const sourceEntity = entities.find((e) => e.id === edgeData.source_entity_id);
+    const targetEntity = entities.find((e) => e.id === edgeData.target_entity_id);
 
     // ── 3. Find shared works via credits (source of truth) ──
-    //
-    // Instead of relying on the edge's stored evidence (which may use
-    // a different format), we query credits directly to find every work
-    // where BOTH entities are credited.
-
     const srcId = edgeData.source_entity_id;
     const tgtId = edgeData.target_entity_id;
 
-    // Helper: fetch ALL credits for an entity (paginated to avoid 1000-row Supabase limit)
-    async function fetchAllCreditsForEntity(entityId: string) {
-      const all: Array<{ work_id: string; role: string }> = [];
-      const PAGE = 1000;
-      let offset = 0;
-      // eslint-disable-next-line no-constant-condition
-      while (true) {
-        const { data } = (await sb
-          .from("credits")
-          .select("work_id, role")
-          .eq("entity_id", entityId)
-          .range(offset, offset + PAGE - 1)) as {
-          data: Array<{ work_id: string; role: string }> | null;
-        };
-        const rows = data ?? [];
-        all.push(...rows);
-        if (rows.length < PAGE) break;
-        offset += PAGE;
-      }
-      return all;
-    }
+    // Get all credits for both entities in a single query
+    const allCredits = await query<{ entity_id: string; work_id: string; role: string }>(
+      `SELECT entity_id, work_id, role FROM musiqueos.credits
+       WHERE entity_id = ANY($1)`,
+      [[srcId, tgtId]],
+    );
 
-    // 3a. Get all credits for source entity
-    const srcCredits = await fetchAllCreditsForEntity(srcId);
+    const srcCredits = allCredits.filter((c) => c.entity_id === srcId);
+    const tgtCredits = allCredits.filter((c) => c.entity_id === tgtId);
 
-    // 3b. Get all credits for target entity
-    const tgtCredits = await fetchAllCreditsForEntity(tgtId);
-
-    // 3c. Find shared work IDs
+    // Find shared work IDs
     const srcWorkIds = new Set(srcCredits.map((c) => c.work_id));
     const sharedWorkIds = new Set(
       tgtCredits.filter((c) => srcWorkIds.has(c.work_id)).map((c) => c.work_id),
     );
 
-    // 3d. Build role map per work for both entities
+    // Build role map per work for both entities
     const creditsMap = new Map<string, Array<{ entity_id: string; entity_name: string; role: string }>>();
     for (const c of srcCredits) {
       if (!sharedWorkIds.has(c.work_id)) continue;
@@ -123,27 +101,28 @@ export async function GET(request: NextRequest) {
       creditsMap.set(c.work_id, arr);
     }
 
-    // 3e. Fetch work details in bulk
-    const worksMap = new Map<string, WorkRow>();
+    // Fetch work details in bulk
     const uniqueWorkIds = [...sharedWorkIds];
-    for (let i = 0; i < uniqueWorkIds.length; i += 200) {
-      const chunk = uniqueWorkIds.slice(i, i + 200);
-      const { data: works } = (await sb
-        .from("works")
-        .select("*")
-        .in("id", chunk)) as { data: WorkRow[] | null };
-      for (const w of works ?? []) worksMap.set(w.id, w);
-    }
+    const works = uniqueWorkIds.length > 0
+      ? await query<{ id: string; title: string; type: string; date: string | null }>(
+          'SELECT id, title, type, date FROM musiqueos.works WHERE id = ANY($1)',
+          [uniqueWorkIds],
+        )
+      : [];
+    const worksMap = new Map(works.map((w) => [w.id, w]));
 
-    // 3f. Assemble rich evidence
+    // Assemble rich evidence
     const evidence: EvidenceDetail[] = uniqueWorkIds.map((workId) => {
       const work = worksMap.get(workId);
-      const year = work?.date ? parseInt(work.date.slice(0, 4), 10) || null : null;
+      const dateStr = work?.date instanceof Date
+        ? work.date.toISOString().slice(0, 10)
+        : typeof work?.date === "string" ? work.date : null;
+      const year = dateStr ? parseInt(dateStr.slice(0, 4), 10) || null : null;
       return {
         work_id: workId,
         work_title: work?.title ?? "Unknown",
         work_type: work?.type ?? "recording",
-        work_date: work?.date ?? null,
+        work_date: dateStr,
         roles: creditsMap.get(workId) ?? [],
         year,
         source_url: null,
@@ -167,7 +146,7 @@ export async function GET(request: NextRequest) {
             id: sourceEntity.id,
             name: sourceEntity.name,
             type: sourceEntity.type,
-            score_final: sourceEntity.entity_scores?.score_final ?? 0,
+            score_final: sourceEntity.score_final ?? 0,
           }
         : null,
       target_entity: targetEntity
@@ -175,7 +154,7 @@ export async function GET(request: NextRequest) {
             id: targetEntity.id,
             name: targetEntity.name,
             type: targetEntity.type,
-            score_final: targetEntity.entity_scores?.score_final ?? 0,
+            score_final: targetEntity.score_final ?? 0,
           }
         : null,
       evidence_count: evidence.length,

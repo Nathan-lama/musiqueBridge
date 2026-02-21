@@ -1,6 +1,5 @@
 import type { BridgePath, GraphEdge, GraphEvidence } from "@/lib/types/graph";
-import { createServerClient } from "@/lib/supabase/server";
-import type { EdgeRow } from "@/lib/supabase/types";
+import { query } from "@/lib/db";
 
 interface AdjEdge {
   id: string;
@@ -20,27 +19,32 @@ export async function findBridge(
   sourceId: string,
   targetId: string,
 ): Promise<BridgePath | null> {
-  const supabase = createServerClient();
+  const edges = await query<{
+    id: string;
+    source_entity_id: string;
+    target_entity_id: string;
+    edge_type: string;
+    weight: number;
+    evidence: unknown;
+    first_year: number | null;
+    last_year: number | null;
+  }>(`
+    SELECT id, source_entity_id, target_entity_id, edge_type::text,
+           weight, evidence, first_year, last_year
+    FROM musiqueos.edges
+  `);
 
-  // Load full edge set (for demo scale this is fine; for prod use a Postgres function)
-  const { data: rawEdges, error } = await supabase
-    .from("edges")
-    .select("id, source_entity_id, target_entity_id, edge_type, weight, evidence, first_year, last_year");
-
-  if (error) throw new Error(`Edge fetch failed: ${error.message}`);
-
-  const edges = (rawEdges as Pick<EdgeRow, "id" | "source_entity_id" | "target_entity_id" | "edge_type" | "weight" | "evidence" | "first_year" | "last_year">[] | null) ?? [];
   if (edges.length === 0) return null;
 
   // Build adjacency list (undirected)
   const adj = new Map<string, AdjEdge[]>();
 
-  const addEdge = (from: string, to: string, e: typeof edges[number]) => {
+  const addEdge = (from: string, to: string, e: (typeof edges)[number]) => {
     if (!adj.has(from)) adj.set(from, []);
     adj.get(from)!.push({
       id: e.id,
       target: to,
-      weight: e.weight > 0 ? 1 / e.weight : 100, // inverse: stronger = shorter
+      weight: e.weight > 0 ? 1 / e.weight : 100,
       edgeType: e.edge_type,
       evidence: parseEvidence(e.evidence),
       firstYear: e.first_year ?? undefined,
@@ -61,11 +65,9 @@ export async function findBridge(
   dist.set(sourceId, 0);
   prev.set(sourceId, null);
 
-  // Simple priority queue (fine for <10k nodes)
   const pq: { node: string; cost: number }[] = [{ node: sourceId, cost: 0 }];
 
   while (pq.length > 0) {
-    // Extract min
     pq.sort((a, b) => a.cost - b.cost);
     const current = pq.shift()!;
 
@@ -86,7 +88,6 @@ export async function findBridge(
     }
   }
 
-  // Reconstruct path
   if (!prev.has(targetId)) return null;
 
   const path: string[] = [];
@@ -103,7 +104,7 @@ export async function findBridge(
       source: entry.node,
       target: current,
       type: entry.edge.edgeType as GraphEdge["type"],
-      weight: 1 / entry.edge.weight, // convert back to original weight
+      weight: 1 / entry.edge.weight,
       firstYear: entry.edge.firstYear,
       lastYear: entry.edge.lastYear,
       evidence: entry.edge.evidence,

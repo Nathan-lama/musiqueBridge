@@ -76,6 +76,8 @@ export default function GraphPage() {
   const [selectedNode, setSelectedNode] = useState<GraphNode | null>(null);
   const [selectedEdge, setSelectedEdge] = useState<GraphEdge | null>(null);
   const [selectedWorkId, setSelectedWorkId] = useState<string | null>(null);
+  const [focusNodeId, setFocusNodeId] = useState<string | null>(null);
+  const [pendingFocusId, setPendingFocusId] = useState<string | null>(null);
   const [bridgePath, setBridgePath] = useState<string[] | null>(null);
   const [bridgeInfo, setBridgeInfo] = useState<{ from: string; to: string } | null>(null);
   const [loading, setLoading] = useState(true);
@@ -148,6 +150,7 @@ export default function GraphPage() {
     setSelectedNode(node);
     setSelectedEdge(null);
     setSelectedWorkId(null);
+    setFocusNodeId(null); // clear so next search focus works fresh
   }, []);
 
   const handleEdgeClick = useCallback((edge: GraphEdge) => {
@@ -207,6 +210,10 @@ export default function GraphPage() {
       if (found) {
         setSelectedNode(found);
         setSelectedEdge(null);
+        setFocusNodeId(entity.id);
+      } else {
+        // Node not in graph yet (just imported) — remember it for after refresh
+        setPendingFocusId(entity.id);
       }
     },
     [graphData.nodes],
@@ -228,6 +235,7 @@ export default function GraphPage() {
   /** Called by SearchBar when background ingest completes — refresh graph */
   const handleImportDone = useCallback(() => {
     setFilters((prev) => ({ ...prev }));
+    // pendingFocusId will be resolved once graphData updates (see effect below)
   }, []);
 
   /** Called periodically while ingest is running — live-refresh the graph */
@@ -235,8 +243,18 @@ export default function GraphPage() {
     setFilters((prev) => ({ ...prev }));
   }, []);
 
-  // ── Refresh & Purge ───────────────────────────────────────
-
+  // ── Resolve pendingFocusId after graph data refreshes ─────
+  useEffect(() => {
+    if (!pendingFocusId) return;
+    const found = graphData.nodes.find((n) => n.id === pendingFocusId);
+    if (found) {
+      setSelectedNode(found);
+      setSelectedEdge(null);
+      setSelectedWorkId(null);
+      setFocusNodeId(pendingFocusId);
+      setPendingFocusId(null);
+    }
+  }, [graphData.nodes, pendingFocusId]);
   const [refreshing, setRefreshing] = useState(false);
   const [scoring, setScoring] = useState(false);
   const [purging, setPurging] = useState(false);
@@ -523,6 +541,7 @@ export default function GraphPage() {
               nodes={graphData.nodes}
               edges={graphData.edges}
               selectedNodeId={selectedNode?.id ?? null}
+              focusNodeId={focusNodeId}
               highlightedPath={bridgePath}
               onNodeClick={handleNodeClick}
               onEdgeClick={handleEdgeClick}
