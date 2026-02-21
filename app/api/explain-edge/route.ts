@@ -14,7 +14,6 @@ import type {
   EdgeRow,
   EntityRow,
   EntityScoreRow,
-  CreditRow,
   WorkRow,
 } from "@/lib/supabase/types";
 
@@ -66,69 +65,89 @@ export async function GET(request: NextRequest) {
     const sourceEntity = entities?.find((e) => e.id === edgeData.source_entity_id);
     const targetEntity = entities?.find((e) => e.id === edgeData.target_entity_id);
 
-    // ── 3. Build rich evidence from stored evidence array ───
-    const rawEvidence = Array.isArray(edgeData.evidence) ? edgeData.evidence : [];
+    // ── 3. Find shared works via credits (source of truth) ──
+    //
+    // Instead of relying on the edge's stored evidence (which may use
+    // a different format), we query credits directly to find every work
+    // where BOTH entities are credited.
 
-    // Collect work IDs from evidence to fetch details
-    const workIds = rawEvidence
-      .map((ev) => (ev as Record<string, unknown>).work_id as string)
-      .filter(Boolean);
+    const srcId = edgeData.source_entity_id;
+    const tgtId = edgeData.target_entity_id;
 
-    // Fetch works in bulk
-    const worksMap = new Map<string, WorkRow>();
-    if (workIds.length > 0) {
-      const uniqueWorkIds = [...new Set(workIds)];
-      for (let i = 0; i < uniqueWorkIds.length; i += 200) {
-        const chunk = uniqueWorkIds.slice(i, i + 200);
-        const { data: works } = (await sb
-          .from("works")
-          .select("*")
-          .in("id", chunk)) as { data: WorkRow[] | null };
-        for (const w of works ?? []) worksMap.set(w.id, w);
-      }
-    }
-
-    // Fetch shared credits between the two entities for these works
-    const creditsMap = new Map<string, Array<{ entity_id: string; entity_name: string; role: string }>>();
-    if (workIds.length > 0) {
-      const uniqueWorkIds = [...new Set(workIds)];
-      for (let i = 0; i < uniqueWorkIds.length; i += 200) {
-        const chunk = uniqueWorkIds.slice(i, i + 200);
-        const { data: credits } = (await sb
+    // Helper: fetch ALL credits for an entity (paginated to avoid 1000-row Supabase limit)
+    async function fetchAllCreditsForEntity(entityId: string) {
+      const all: Array<{ work_id: string; role: string }> = [];
+      const PAGE = 1000;
+      let offset = 0;
+      // eslint-disable-next-line no-constant-condition
+      while (true) {
+        const { data } = (await sb
           .from("credits")
-          .select("work_id, entity_id, role")
-          .in("work_id", chunk)
-          .in("entity_id", [edgeData.source_entity_id, edgeData.target_entity_id])) as {
-          data: Array<Pick<CreditRow, "work_id" | "entity_id" | "role">> | null;
+          .select("work_id, role")
+          .eq("entity_id", entityId)
+          .range(offset, offset + PAGE - 1)) as {
+          data: Array<{ work_id: string; role: string }> | null;
         };
-        for (const c of credits ?? []) {
-          const arr = creditsMap.get(c.work_id) ?? [];
-          const entityName =
-            c.entity_id === sourceEntity?.id
-              ? sourceEntity?.name
-              : c.entity_id === targetEntity?.id
-                ? targetEntity?.name
-                : c.entity_id;
-          arr.push({ entity_id: c.entity_id, entity_name: entityName ?? c.entity_id, role: c.role });
-          creditsMap.set(c.work_id, arr);
-        }
+        const rows = data ?? [];
+        all.push(...rows);
+        if (rows.length < PAGE) break;
+        offset += PAGE;
       }
+      return all;
     }
 
-    // Assemble rich evidence
-    const evidence: EvidenceDetail[] = rawEvidence.map((ev) => {
-      const raw = ev as Record<string, unknown>;
-      const workId = raw.work_id as string;
+    // 3a. Get all credits for source entity
+    const srcCredits = await fetchAllCreditsForEntity(srcId);
+
+    // 3b. Get all credits for target entity
+    const tgtCredits = await fetchAllCreditsForEntity(tgtId);
+
+    // 3c. Find shared work IDs
+    const srcWorkIds = new Set(srcCredits.map((c) => c.work_id));
+    const sharedWorkIds = new Set(
+      tgtCredits.filter((c) => srcWorkIds.has(c.work_id)).map((c) => c.work_id),
+    );
+
+    // 3d. Build role map per work for both entities
+    const creditsMap = new Map<string, Array<{ entity_id: string; entity_name: string; role: string }>>();
+    for (const c of srcCredits) {
+      if (!sharedWorkIds.has(c.work_id)) continue;
+      const arr = creditsMap.get(c.work_id) ?? [];
+      arr.push({ entity_id: srcId, entity_name: sourceEntity?.name ?? srcId, role: c.role });
+      creditsMap.set(c.work_id, arr);
+    }
+    for (const c of tgtCredits) {
+      if (!sharedWorkIds.has(c.work_id)) continue;
+      const arr = creditsMap.get(c.work_id) ?? [];
+      arr.push({ entity_id: tgtId, entity_name: targetEntity?.name ?? tgtId, role: c.role });
+      creditsMap.set(c.work_id, arr);
+    }
+
+    // 3e. Fetch work details in bulk
+    const worksMap = new Map<string, WorkRow>();
+    const uniqueWorkIds = [...sharedWorkIds];
+    for (let i = 0; i < uniqueWorkIds.length; i += 200) {
+      const chunk = uniqueWorkIds.slice(i, i + 200);
+      const { data: works } = (await sb
+        .from("works")
+        .select("*")
+        .in("id", chunk)) as { data: WorkRow[] | null };
+      for (const w of works ?? []) worksMap.set(w.id, w);
+    }
+
+    // 3f. Assemble rich evidence
+    const evidence: EvidenceDetail[] = uniqueWorkIds.map((workId) => {
       const work = worksMap.get(workId);
+      const year = work?.date ? parseInt(work.date.slice(0, 4), 10) || null : null;
       return {
-        work_id: workId ?? "",
-        work_title: (raw.work_title as string) ?? work?.title ?? "Unknown",
+        work_id: workId,
+        work_title: work?.title ?? "Unknown",
         work_type: work?.type ?? "recording",
         work_date: work?.date ?? null,
         roles: creditsMap.get(workId) ?? [],
-        year: (raw.year as number) ?? null,
-        source_url: (raw.source_url as string) ?? null,
-        note: (raw.note as string) ?? null,
+        year,
+        source_url: null,
+        note: null,
       };
     });
 

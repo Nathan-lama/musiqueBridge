@@ -66,27 +66,57 @@ function computeWeight(worksShared: number, recentWorks: number): number {
 export async function buildEdgesForEntity(entityId: string): Promise<number> {
   const sb = createServerClient();
 
-  // 1. Get all credits for this entity, with work info
-  const { data: myCredits, error: creditsErr } = await sb
-    .from("credits")
-    .select("*, works!inner(title, date, type)")
-    .eq("entity_id", entityId)
-    .eq("source", "musicbrainz");
+  // 1. Get all credits for this entity, with work info (paginated)
+  const myCredits: Record<string, unknown>[] = [];
+  {
+    const PAGE = 1000;
+    let offset = 0;
+    // eslint-disable-next-line no-constant-condition
+    while (true) {
+      const { data, error } = await sb
+        .from("credits")
+        .select("*, works!inner(title, date, type)")
+        .eq("entity_id", entityId)
+        .eq("source", "musicbrainz")
+        .range(offset, offset + PAGE - 1);
+      if (error) throw new Error(`Credits fetch failed: ${error.message}`);
+      const rows = (data ?? []) as Record<string, unknown>[];
+      myCredits.push(...rows);
+      if (rows.length < PAGE) break;
+      offset += PAGE;
+    }
+  }
 
-  if (creditsErr) throw new Error(`Credits fetch failed: ${creditsErr.message}`);
-  if (!myCredits || myCredits.length === 0) return 0;
+  if (myCredits.length === 0) return 0;
 
-  const workIds = myCredits.map((c: Record<string, unknown>) => c.work_id as string);
+  const workIds = myCredits.map((c) => c.work_id as string);
 
-  // 2. Find other entities credited on same works
-  const { data: coCredits, error: coErr } = await sb
-    .from("credits")
-    .select("*, works!inner(title, date, type)")
-    .in("work_id", workIds)
-    .neq("entity_id", entityId);
+  // 2. Find other entities credited on same works (paginated, batched by workIds)
+  const allCoCredits: Record<string, unknown>[] = [];
+  {
+    const uniqueWorkIds = [...new Set(workIds)];
+    for (let i = 0; i < uniqueWorkIds.length; i += 200) {
+      const chunk = uniqueWorkIds.slice(i, i + 200);
+      const PAGE = 1000;
+      let offset = 0;
+      // eslint-disable-next-line no-constant-condition
+      while (true) {
+        const { data, error } = await sb
+          .from("credits")
+          .select("*, works!inner(title, date, type)")
+          .in("work_id", chunk)
+          .neq("entity_id", entityId)
+          .range(offset, offset + PAGE - 1);
+        if (error) throw new Error(`Co-credits fetch failed: ${error.message}`);
+        const rows = (data ?? []) as Record<string, unknown>[];
+        allCoCredits.push(...rows);
+        if (rows.length < PAGE) break;
+        offset += PAGE;
+      }
+    }
+  }
 
-  if (coErr) throw new Error(`Co-credits fetch failed: ${coErr.message}`);
-  if (!coCredits || coCredits.length === 0) return 0;
+  if (allCoCredits.length === 0) return 0;
 
   // 3. Group co-credits by other entity
   const byEntity = new Map<
@@ -94,11 +124,11 @@ export async function buildEdgesForEntity(entityId: string): Promise<number> {
     Array<CreditWithWork>
   >();
 
-  for (const cc of coCredits) {
-    const otherId = (cc as Record<string, unknown>).entity_id as string;
-    const work = (cc as Record<string, unknown>).works as Record<string, unknown>;
+  for (const cc of allCoCredits) {
+    const otherId = cc.entity_id as string;
+    const work = cc.works as Record<string, unknown>;
     const enriched: CreditWithWork = {
-      ...(cc as CreditRow),
+      ...(cc as unknown as CreditRow),
       work_title: work.title as string,
       work_date: work.date as string | null,
       work_type: work.type as string,

@@ -175,6 +175,32 @@ export default function GraphPage() {
     [graphData.nodes],
   );
 
+  /** Navigate to an entity from EdgePanel or NodePanel connections */
+  const handleEntityClick = useCallback(
+    (entityId: string) => {
+      const found = graphData.nodes.find((n) => n.id === entityId);
+      if (found) {
+        setSelectedNode(found);
+        setSelectedEdge(null);
+        setSelectedWorkId(null);
+      }
+    },
+    [graphData.nodes],
+  );
+
+  /** Navigate to an edge detail from NodePanel connections tab */
+  const handleEdgeNavigate = useCallback(
+    (edgeId: string) => {
+      const found = graphData.edges.find((e) => e.id === edgeId);
+      if (found) {
+        setSelectedEdge(found);
+        setSelectedNode(null);
+        setSelectedWorkId(null);
+      }
+    },
+    [graphData.edges],
+  );
+
   const handleSearchSelect = useCallback(
     (entity: { id: string; name: string }) => {
       const found = graphData.nodes.find((n) => n.id === entity.id);
@@ -201,6 +227,11 @@ export default function GraphPage() {
 
   /** Called by SearchBar when background ingest completes — refresh graph */
   const handleImportDone = useCallback(() => {
+    setFilters((prev) => ({ ...prev }));
+  }, []);
+
+  /** Called periodically while ingest is running — live-refresh the graph */
+  const handleLiveUpdate = useCallback(() => {
     setFilters((prev) => ({ ...prev }));
   }, []);
 
@@ -351,7 +382,7 @@ export default function GraphPage() {
         {/* ── Left sidebar ────────────────────────────────── */}
         <aside className="flex w-80 shrink-0 flex-col overflow-y-auto border-r border-zinc-800 p-4">
           <Section title="Search">
-            <SearchBar onSelect={handleSearchSelect} onImportDone={handleImportDone} />
+            <SearchBar onSelect={handleSearchSelect} onImportDone={handleImportDone} onLiveUpdate={handleLiveUpdate} />
           </Section>
 
           <Section title="Filters" defaultOpen={false}>
@@ -526,9 +557,9 @@ export default function GraphPage() {
               onWorkClick={handleWorkClick}
             />
           ) : selectedNode ? (
-            <NodePanel node={selectedNode} onClose={closePanel} onWorkClick={handleWorkClick} />
+            <NodePanel node={selectedNode} onClose={closePanel} onWorkClick={handleWorkClick} onEdgeClick={handleEdgeNavigate} onEntityClick={handleEntityClick} />
           ) : selectedEdge ? (
-            <EdgePanel edge={selectedEdge} entityNames={entityNames} onClose={closePanel} />
+            <EdgePanel edge={selectedEdge} entityNames={entityNames} onClose={closePanel} onEntityClick={handleEntityClick} onWorkClick={handleWorkClick} />
           ) : null}
         </aside>
       </div>

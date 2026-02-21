@@ -10,6 +10,10 @@ interface NodePanelProps {
   node: GraphNode | null;
   onClose: () => void;
   onWorkClick: (workId: string) => void;
+  /** Navigate to an edge detail (collaboration view) */
+  onEdgeClick?: (edgeId: string) => void;
+  /** Navigate to another entity */
+  onEntityClick?: (entityId: string) => void;
 }
 
 interface WorkCredit {
@@ -128,7 +132,7 @@ type TabId = "discography" | "credits" | "connections";
 
 // ── Component ───────────────────────────────────────────────
 
-export default function NodePanel({ node, onClose, onWorkClick }: NodePanelProps) {
+export default function NodePanel({ node, onClose, onWorkClick, onEdgeClick, onEntityClick }: NodePanelProps) {
   const [detail, setDetail] = useState<EntityDetail | null>(null);
   const [loading, setLoading] = useState(false);
   const [resyncing, setResyncing] = useState(false);
@@ -450,14 +454,22 @@ export default function NodePanel({ node, onClose, onWorkClick }: NodePanelProps
                         e.source_entity_id === node.id
                           ? e.target_entity
                           : e.source_entity;
+                      const otherId =
+                        e.source_entity_id === node.id
+                          ? e.target_entity_id
+                          : e.source_entity_id;
                       return (
                         <li
                           key={e.id}
-                          className="flex items-center justify-between rounded-md bg-zinc-900 px-3 py-2 text-sm"
+                          className="flex items-center justify-between rounded-md bg-zinc-900 px-3 py-2 text-sm group"
                         >
-                          <span className="font-medium text-white truncate">
+                          <button
+                            className="font-medium text-white truncate hover:text-violet-400 transition-colors text-left"
+                            title="Voir cet artiste"
+                            onClick={() => onEntityClick?.(otherId)}
+                          >
                             {other?.name ?? "?"}
-                          </span>
+                          </button>
                           <div className="flex items-center gap-2 shrink-0">
                             <span className="rounded bg-zinc-800 px-2 py-0.5 text-xs text-zinc-400">
                               {e.edge_type.replace(/_/g, " ")}
@@ -465,6 +477,13 @@ export default function NodePanel({ node, onClose, onWorkClick }: NodePanelProps
                             <span className="text-xs text-zinc-500">
                               {e.weight.toFixed(1)}
                             </span>
+                            <button
+                              className="rounded bg-zinc-800 px-2 py-0.5 text-xs text-violet-400 hover:bg-violet-900/40 transition-colors opacity-0 group-hover:opacity-100"
+                              title="Voir les collaborations"
+                              onClick={() => onEdgeClick?.(e.id)}
+                            >
+                              détails
+                            </button>
                           </div>
                         </li>
                       );

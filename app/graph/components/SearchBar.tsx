@@ -17,6 +17,8 @@ interface SearchResult {
 interface SearchBarProps {
   onSelect: (entity: SearchResult) => void;
   onImportDone?: () => void;
+  /** Called periodically (~8s) while ingest is running so the graph updates live */
+  onLiveUpdate?: () => void;
   placeholder?: string;
 }
 
@@ -33,7 +35,10 @@ interface IngestProgress {
   error?: string;
 }
 
-export default function SearchBar({ onSelect, onImportDone, placeholder = "Search artists, producers…" }: SearchBarProps) {
+/** Minimum interval between live graph refreshes during ingest (ms) */
+const LIVE_REFRESH_INTERVAL = 8000;
+
+export default function SearchBar({ onSelect, onImportDone, onLiveUpdate, placeholder = "Search artists, producers…" }: SearchBarProps) {
   const [query, setQuery] = useState("");
   const [results, setResults] = useState<SearchResult[]>([]);
   const [isOpen, setIsOpen] = useState(false);
@@ -45,6 +50,7 @@ export default function SearchBar({ onSelect, onImportDone, placeholder = "Searc
   const pollRef = useRef<ReturnType<typeof setInterval>>(null);
   const debounceRef = useRef<ReturnType<typeof setTimeout>>(null);
   const containerRef = useRef<HTMLDivElement>(null);
+  const lastLiveRefreshRef = useRef<number>(0);
 
   // ── Progress polling ───────────────────────────────────────
   const stopPolling = useCallback(() => {
@@ -58,6 +64,7 @@ export default function SearchBar({ onSelect, onImportDone, placeholder = "Searc
     stopPolling();
     setSyncing(true);
     setProgress(null);
+    lastLiveRefreshRef.current = Date.now();
     pollRef.current = setInterval(async () => {
       try {
         const res = await fetch(`/api/ingest-bg/progress?entityId=${entityId}`);
@@ -75,13 +82,20 @@ export default function SearchBar({ onSelect, onImportDone, placeholder = "Searc
             if (p.status === "done") {
               onImportDone?.();
             }
+          } else {
+            // Live refresh: periodically update the graph while ingest is running
+            const now = Date.now();
+            if (now - lastLiveRefreshRef.current >= LIVE_REFRESH_INTERVAL) {
+              lastLiveRefreshRef.current = now;
+              onLiveUpdate?.();
+            }
           }
         }
       } catch {
         // network error — keep polling
       }
     }, 1500);
-  }, [stopPolling, onImportDone]);
+  }, [stopPolling, onImportDone, onLiveUpdate]);
 
   // Cleanup on unmount
   useEffect(() => () => stopPolling(), [stopPolling]);

@@ -31,7 +31,7 @@ import {
   clearNormalizeCaches,
 } from "@/lib/ingest/normalize";
 import { buildEdgesForEntity, computeInitialScore } from "@/lib/ingest/build-edges";
-import type { MBArtistCredit } from "@/lib/ingest/musicbrainz-api";
+import type { MBArtistCredit, MBRelation } from "@/lib/ingest/musicbrainz-api";
 import {
   startProgress,
   updateProgress,
@@ -42,6 +42,42 @@ import { computeAndStoreScores } from "@/lib/scoring";
 
 // ── Detached background work ────────────────────────────────
 
+/**
+ * Process artist relations attached to a recording.
+ * This discovers producers, mixers, engineers, etc. that are NOT
+ * listed in artist-credit (which only includes performers).
+ */
+async function processRecordingRelations(
+  relations: MBRelation[] | undefined,
+  workId: string,
+  discoveredEntityIds: Set<string>,
+): Promise<number> {
+  if (!relations || relations.length === 0) return 0;
+  let credits = 0;
+  for (const rel of relations) {
+    // Only process artist relations
+    if (rel["target-type"] !== "artist" || !rel.artist) continue;
+    try {
+      const creditEntity = await upsertEntityFromCredit(rel.artist);
+      discoveredEntityIds.add(creditEntity.id);
+      await insertCredit({
+        workId,
+        entityId: creditEntity.id,
+        role: inferCreditRole(rel.type, rel.attributes),
+        raw: {
+          relation_type: rel.type,
+          attributes: rel.attributes,
+          musicbrainz_artist_id: rel.artist.id,
+        },
+      });
+      credits++;
+    } catch {
+      // skip
+    }
+  }
+  return credits;
+}
+
 async function runBackgroundIngest(mbid: string, entityId: string) {
   const t0 = Date.now();
 
@@ -50,9 +86,29 @@ async function runBackgroundIngest(mbid: string, entityId: string) {
 
   let worksCreated = 0;
   let creditsCreated = 0;
+  let edgesCreated = 0;
   const discoveredEntityIds = new Set<string>([entityId]);
   /** Track MB recording IDs we've already fully processed (with credits) */
   const processedRecordingIds = new Set<string>();
+  /** Entities whose edges have already been built */
+  const edgesBuiltFor = new Set<string>();
+
+  // ── Helper: build edges for newly discovered entities ─────
+  // Called periodically during ingestion so links appear live.
+  async function flushEdges() {
+    const pending = [...discoveredEntityIds].filter((id) => !edgesBuiltFor.has(id));
+    if (pending.length === 0) return;
+    for (const eid of pending) {
+      try {
+        edgesCreated += await buildEdgesForEntity(eid);
+        await computeInitialScore(eid);
+      } catch {
+        // skip
+      }
+      edgesBuiltFor.add(eid);
+    }
+    updateProgress(entityId, { edges: edgesCreated });
+  }
 
   // Fetch artist (should be cached from quick-ingest)
   const mbArtist = await fetchArtist(mbid);
@@ -162,6 +218,9 @@ async function runBackgroundIngest(mbid: string, entityId: string) {
     }
   }
 
+  // Build edges for entities discovered so far (after Step 2)
+  await flushEdges();
+
   // ── Step 3: Fetch ALL release-groups (paginated) + deep-crawl tracklists ──
   // Combined: fetch RGs, upsert, then crawl tracklists in the same pass.
   // This avoids re-fetching release-groups twice and discovers artists from tracklists FIRST.
@@ -262,6 +321,7 @@ async function runBackgroundIngest(mbid: string, entityId: string) {
             // Mark this recording as fully processed (has credits from tracklist)
             processedRecordingIds.add(track.recording.id);
 
+            // Process performer credits (artist-credit = names on the track)
             const trackCredits = track["artist-credit"] ?? track.recording["artist-credit"] ?? [];
             for (const ac of trackCredits as MBArtistCredit[]) {
               try {
@@ -277,6 +337,14 @@ async function runBackgroundIngest(mbid: string, entityId: string) {
                 // skip
               }
             }
+
+            // Process recording relations (producers, mixers, engineers, etc.)
+            const recRelations = track.recording.relations;
+            creditsCreated += await processRecordingRelations(
+              recRelations,
+              recRow.id,
+              discoveredEntityIds,
+            );
           } catch {
             // skip
           }
@@ -294,7 +362,14 @@ async function runBackgroundIngest(mbid: string, entityId: string) {
         discovered: discoveredEntityIds.size,
       });
     }
+    // Build edges every 5 albums so links appear incrementally
+    if (albumIdx % 5 === 0) {
+      await flushEdges();
+    }
   }
+
+  // Flush edges after all tracklists
+  await flushEdges();
 
   // ── Step 4: Fetch remaining recordings for artist discovery ──
   // Only fetch recordings NOT already processed via tracklist crawl.
@@ -324,9 +399,11 @@ async function runBackgroundIngest(mbid: string, entityId: string) {
   for (const rel of dedupedRecRels) {
     try {
       const fullRec = await fetchRecording(rel.recording!.id);
+      const workRow = await upsertRecording(fullRec);
+      processedRecordingIds.add(fullRec.id);
+
+      // Process performer credits (artist-credit)
       if (fullRec["artist-credit"]) {
-        const workRow = await upsertRecording(fullRec);
-        processedRecordingIds.add(fullRec.id);
         for (const ac of fullRec["artist-credit"] as MBArtistCredit[]) {
           try {
             const creditEntity = await upsertEntityFromCredit(ac.artist);
@@ -342,6 +419,13 @@ async function runBackgroundIngest(mbid: string, entityId: string) {
           }
         }
       }
+
+      // Process recording relations (producers, mixers, engineers, etc.)
+      creditsCreated += await processRecordingRelations(
+        fullRec.relations,
+        workRow.id,
+        discoveredEntityIds,
+      );
     } catch {
       // skip
     }
@@ -353,32 +437,21 @@ async function runBackgroundIngest(mbid: string, entityId: string) {
         discovered: discoveredEntityIds.size,
       });
     }
+    // Build edges every 20 recording discoveries
+    if (discIdx % 20 === 0) {
+      await flushEdges();
+    }
   }
 
-  // ── Step 5: Build edges ──
+  // ── Step 5: Final edge flush ──
+  // Build edges for any remaining entities not yet processed
   updateProgress(entityId, {
-    step: `Construction des liens (0/${discoveredEntityIds.size})…`,
+    step: `Finalisation des liens…`,
     works: worksCreated,
     credits: creditsCreated,
     discovered: discoveredEntityIds.size,
   });
-  let edgesCreated = 0;
-  let edgeIdx = 0;
-  for (const eid of discoveredEntityIds) {
-    try {
-      edgesCreated += await buildEdgesForEntity(eid);
-      await computeInitialScore(eid);
-    } catch {
-      // skip
-    }
-    edgeIdx++;
-    if (edgeIdx % 10 === 0) {
-      updateProgress(entityId, {
-        step: `Construction des liens (${edgeIdx}/${discoveredEntityIds.size})…`,
-        edges: edgesCreated,
-      });
-    }
-  }
+  await flushEdges();
 
   // ── Step 6: Full scoring pass ──
   updateProgress(entityId, {

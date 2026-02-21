@@ -120,12 +120,23 @@ export default function GraphCanvas({
     return { nodes: fgNodes, links: fgLinks };
   }, [nodes, edges]);
 
-  // Zoom to fit on data change
+  // Zoom to fit only on first load or large data changes (not on every live update)
+  const prevCountRef = useRef({ nodes: 0, edges: 0 });
   useEffect(() => {
-    const timer = setTimeout(() => {
-      fgRef.current?.zoomToFit(400, 60);
-    }, 500);
-    return () => clearTimeout(timer);
+    const prev = prevCountRef.current;
+    const nodeDelta = Math.abs(nodes.length - prev.nodes);
+    const edgeDelta = Math.abs(edges.length - prev.edges);
+    // Only zoom if this is the first load or a significant change (>20% growth)
+    const isFirstLoad = prev.nodes === 0 && nodes.length > 0;
+    const significantChange =
+      prev.nodes > 0 && (nodeDelta / prev.nodes > 0.2 || edgeDelta / Math.max(prev.edges, 1) > 0.2);
+    prevCountRef.current = { nodes: nodes.length, edges: edges.length };
+    if (isFirstLoad || significantChange) {
+      const timer = setTimeout(() => {
+        fgRef.current?.zoomToFit(400, 60);
+      }, 500);
+      return () => clearTimeout(timer);
+    }
   }, [nodes.length, edges.length]);
 
   // ── Node painter ──────────────────────────────────────────

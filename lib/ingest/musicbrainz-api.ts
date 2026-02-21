@@ -198,7 +198,7 @@ export async function fetchReleaseGroup(mbid: string): Promise<MBReleaseGroup> {
  */
 export async function fetchRelease(mbid: string): Promise<MBRelease> {
   return mbFetch<MBRelease>(
-    `release/${mbid}?fmt=json&inc=recordings+artist-credits`,
+    `release/${mbid}?fmt=json&inc=recordings+artist-credits+artist-rels+recording-level-rels`,
   );
 }
 
@@ -208,7 +208,7 @@ export async function fetchRelease(mbid: string): Promise<MBRelease> {
  */
 export async function fetchRecording(mbid: string): Promise<MBRecording> {
   return mbFetch<MBRecording>(
-    `recording/${mbid}?fmt=json&inc=artist-credits`,
+    `recording/${mbid}?fmt=json&inc=artist-credits+artist-rels`,
   );
 }
 
@@ -332,6 +332,7 @@ export interface MBRecording {
   length?: number;
   "first-release-date"?: string;
   "artist-credit"?: MBArtistCredit[];
+  relations?: MBRelation[];
 }
 
 export interface MBRecordingBrowse {

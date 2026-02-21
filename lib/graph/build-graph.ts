@@ -23,14 +23,24 @@ type EdgeEnriched = EdgeRow & {
 export async function buildGraph(filters: FilterState): Promise<GraphData> {
   const supabase = createServerClient();
 
-  // ── Fetch entities with scores (join instead of view) ─────
-  const { data: rawEntities, error: entitiesError } = await supabase
-    .from("entities")
-    .select("*, entity_scores(*)");
+  // ── Fetch ALL entities with scores (paginated to bypass Supabase 1000-row default) ─
+  const allEntities: EntityWithScore[] = [];
+  const PAGE = 1000;
+  let offset = 0;
+  // eslint-disable-next-line no-constant-condition
+  while (true) {
+    const { data, error } = await supabase
+      .from("entities")
+      .select("*, entity_scores(*)")
+      .range(offset, offset + PAGE - 1);
+    if (error) throw new Error(`Entities fetch failed: ${error.message}`);
+    const rows = (data as EntityWithScore[] | null) ?? [];
+    allEntities.push(...rows);
+    if (rows.length < PAGE) break;
+    offset += PAGE;
+  }
 
-  if (entitiesError) throw new Error(`Entities fetch failed: ${entitiesError.message}`);
-
-  const entities = (rawEntities as EntityWithScore[] | null) ?? [];
+  const entities = allEntities;
 
   // Apply quality tier filter in-memory (score is on joined table)
   const filteredEntities = entities.filter((e) => {
@@ -40,37 +50,39 @@ export async function buildGraph(filters: FilterState): Promise<GraphData> {
     return true;
   });
 
-  // ── Fetch edges ───────────────────────────────────────────
-  let edgesQuery = supabase
-    .from("edges")
-    .select("*, source_entity:entities!edges_source_entity_id_fkey(name, type), target_entity:entities!edges_target_entity_id_fkey(name, type)");
+  // ── Fetch ALL edges (paginated) ───────────────────────────
+  // We build the base filter params, then paginate through all results.
+  const allEdges: EdgeEnriched[] = [];
+  offset = 0;
+  // eslint-disable-next-line no-constant-condition
+  while (true) {
+    let q = supabase
+      .from("edges")
+      .select("*, source_entity:entities!edges_source_entity_id_fkey(name, type), target_entity:entities!edges_target_entity_id_fkey(name, type)")
+      .range(offset, offset + PAGE - 1);
 
-  // Edge type filter
-  if (filters.edgeTypes.length > 0) {
-    edgesQuery = edgesQuery.in("edge_type", filters.edgeTypes);
+    if (filters.edgeTypes.length > 0) {
+      q = q.in("edge_type", filters.edgeTypes);
+    }
+    if (filters.minWeight > 0) {
+      q = q.gte("weight", filters.minWeight);
+    }
+    if (filters.epochRange[0] > 1950) {
+      q = q.or(`last_year.gte.${filters.epochRange[0]},last_year.is.null`);
+    }
+    if (filters.epochRange[1] < 2026) {
+      q = q.or(`first_year.lte.${filters.epochRange[1]},first_year.is.null`);
+    }
+
+    const { data, error } = await q;
+    if (error) throw new Error(`Edges fetch failed: ${error.message}`);
+    const rows = (data as EdgeEnriched[] | null) ?? [];
+    allEdges.push(...rows);
+    if (rows.length < PAGE) break;
+    offset += PAGE;
   }
 
-  // Weight filter
-  if (filters.minWeight > 0) {
-    edgesQuery = edgesQuery.gte("weight", filters.minWeight);
-  }
-
-  // Epoch filter: edges overlapping with the filter range
-  if (filters.epochRange[0] > 1950) {
-    edgesQuery = edgesQuery.or(
-      `last_year.gte.${filters.epochRange[0]},last_year.is.null`
-    );
-  }
-  if (filters.epochRange[1] < 2026) {
-    edgesQuery = edgesQuery.or(
-      `first_year.lte.${filters.epochRange[1]},first_year.is.null`
-    );
-  }
-
-  const { data: rawEdges, error: edgesError } = await edgesQuery;
-  if (edgesError) throw new Error(`Edges fetch failed: ${edgesError.message}`);
-
-  const edges = (rawEdges as EdgeEnriched[] | null) ?? [];
+  const edges = allEdges;
 
   // ── Transform to graph format ─────────────────────────────
   const entityIds = new Set(filteredEntities.map((e) => e.id));
