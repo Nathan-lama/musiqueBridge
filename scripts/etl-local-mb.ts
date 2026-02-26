@@ -7,7 +7,7 @@
  *   npx tsx scripts/etl-local-mb.ts --mbid 164f0d73-1234-4e2c-8743-d77bf2191051
  *   npx tsx scripts/etl-local-mb.ts "Kanye West" --depth 1
  *
- * Everything happens in the local PostgreSQL (Docker). No Supabase.
+ * Everything happens in the local PostgreSQL (Docker).
  * Reads from `musicbrainz` schema, writes to `musiqueos` schema.
  */
 

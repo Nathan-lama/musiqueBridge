@@ -166,18 +166,22 @@ export default function NodePanel({ node, onClose, onWorkClick, onEdgeClick, onE
     fetchDetail(node.id);
   }, [node?.id]);
 
-  // ── Resync handler ────────────────────────────────────────
-
   const handleResync = async () => {
     if (!node) return;
+    const mbid = detail?.entity?.external_ids?.musicbrainz;
+    if (!mbid) {
+      setResyncMsg({ text: "Pas de MusicBrainz ID — impossible de resynchroniser", type: "err" });
+      return;
+    }
+
     setResyncing(true);
     setResyncMsg(null);
     try {
-      // 1. Re-ingest from MusicBrainz
-      const res = await fetch("/api/resync", {
+      // Re-import via local ETL (Docker MusicBrainz DB)
+      const res = await fetch("/api/ingest-local", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ entityId: node.id }),
+        body: JSON.stringify({ mbid: String(mbid) }),
       });
       const data = await res.json();
       if (!data.ok) {
@@ -186,7 +190,34 @@ export default function NodePanel({ node, onClose, onWorkClick, onEdgeClick, onE
         return;
       }
 
-      // 2. Re-score this entity (+ neighbours for accurate peer/indirect metrics)
+      // Wait a bit for the background ETL to complete, then refresh
+      // (ingest-local returns 202 and runs in background)
+      const entityId = data.entityId ?? node.id;
+
+      // Poll until done (max ~30s)
+      let attempts = 0;
+      while (attempts < 20) {
+        await new Promise((r) => setTimeout(r, 1500));
+        attempts++;
+        try {
+          const prog = await fetch(`/api/etl-progress?entityId=${entityId}`);
+          const pdata = await prog.json();
+          if (pdata.progress?.status === "done") {
+            setResyncMsg({
+              text: `Synchronisé — ${pdata.progress.works ?? 0} œuvres, ${pdata.progress.credits ?? 0} crédits, ${pdata.progress.edges ?? 0} liens`,
+              type: "ok",
+            });
+            break;
+          } else if (pdata.progress?.status === "error") {
+            setResyncMsg({ text: pdata.progress.error ?? "Erreur ETL", type: "err" });
+            break;
+          }
+        } catch {
+          // keep trying
+        }
+      }
+
+      // Re-score this entity
       try {
         await fetch("/api/score", {
           method: "POST",
@@ -197,14 +228,8 @@ export default function NodePanel({ node, onClose, onWorkClick, onEdgeClick, onE
         // non-fatal
       }
 
-      // 3. Refresh the panel detail
+      // Refresh the panel detail
       await fetchDetail(node.id);
-
-      const stats = data.stats;
-      setResyncMsg({
-        text: `Synchronisé — ${stats?.newWorks ?? 0} œuvres, ${stats?.newCredits ?? 0} crédits, ${stats?.newEdges ?? 0} liens`,
-        type: "ok",
-      });
     } catch {
       setResyncMsg({ text: "Erreur réseau", type: "err" });
     } finally {
@@ -330,11 +355,10 @@ export default function NodePanel({ node, onClose, onWorkClick, onEdgeClick, onE
               key={tab.id}
               type="button"
               onClick={() => setActiveTab(tab.id)}
-              className={`flex-1 rounded-md px-2 py-1.5 text-xs font-medium transition-colors ${
-                activeTab === tab.id
+              className={`flex-1 rounded-md px-2 py-1.5 text-xs font-medium transition-colors ${activeTab === tab.id
                   ? "bg-violet-600/20 text-violet-300"
                   : "bg-zinc-900 text-zinc-500 hover:bg-zinc-800 hover:text-zinc-300"
-              }`}
+                }`}
             >
               {tab.icon} {tab.label}
             </button>

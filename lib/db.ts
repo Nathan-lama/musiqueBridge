@@ -5,8 +5,6 @@
  * The database contains:
  *   - `musicbrainz` schema: raw MusicBrainz data (artists, recordings, etc.)
  *   - `musiqueos` schema: our graph tables (entities, works, credits, edges, scores)
- *
- * No Supabase — everything is local.
  */
 
 import { Pool } from "pg";

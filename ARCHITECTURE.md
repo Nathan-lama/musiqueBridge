@@ -26,27 +26,22 @@ musiqueos/
 │       └── bridge/route.ts       # GET shortest path A→B
 │
 ├── lib/
-│   ├── supabase/
-│   │   ├── client.ts             # Browser client (anon key)
-│   │   ├── server.ts             # Server client (service key)
-│   │   └── types.ts              # Generated DB types
+│   ├── db.ts                     # PostgreSQL connection pool (pg)
 │   ├── graph/
 │   │   ├── build-graph.ts        # Transform DB rows → graph JSON
 │   │   ├── shortest-path.ts      # Dijkstra / BFS for bridge mode
 │   │   └── scoring.ts            # Compute node size from scores
 │   └── types/
+│       ├── db.ts                 # Database row types
 │       ├── entities.ts           # Entity, Work, Credit TS types
 │       ├── graph.ts              # GraphNode, GraphEdge, GraphData
 │       └── filters.ts            # FilterState type
 │
-├── supabase/
-│   ├── migrations/
-│   │   └── 001_initial_schema.sql  # Core schema
-│   ├── seed.sql                    # Static demo seeds
-│   └── config.toml                 # Supabase local config
+├── scripts/
+│   └── etl-local-mb.ts           # ETL: MusicBrainz schema → musiqueos schema
 │
 ├── public/                       # Static assets
-├── .env.local.example            # SUPABASE_URL, SUPABASE_ANON_KEY, SUPABASE_SERVICE_KEY
+├── .env                          # PG_HOST, PG_PORT, PG_DATABASE, PG_USER, PG_PASSWORD
 ├── package.json
 ├── tsconfig.json
 └── ARCHITECTURE.md               # This file
@@ -58,17 +53,17 @@ musiqueos/
 ┌────────────────────────────────────────────────────────────┐
 │                        Browser                              │
 │                                                              │
-│  SearchBar ──► /api/search ──► Supabase (pg_trgm)          │
-│  GraphCanvas ──► /api/graph ──► build-graph.ts ──► Supabase│
+│  SearchBar ──► /api/search ──► PostgreSQL (pg_trgm)        │
+│  GraphCanvas ──► /api/graph ──► build-graph.ts ──► PG      │
 │  BridgeMode ──► /api/bridge ──► shortest-path.ts           │
-│  NodePanel ──► /api/entity/[id] ──► Supabase               │
+│  NodePanel ──► /api/entity/[id] ──► PostgreSQL              │
 │  EdgePanel ──► evidence from edges.evidence jsonb           │
 └────────────────────────────────────────────────────────────┘
                           │
                           ▼
 ┌────────────────────────────────────────────────────────────┐
 │                  Next.js Route Handlers                      │
-│  (server-side only, use SUPABASE_SERVICE_KEY)               │
+│  (server-side only, uses lib/db.ts connection pool)         │
 │                                                              │
 │  • /api/graph    → SELECT entities + edges + entity_scores  │
 │  • /api/search   → SELECT entities WHERE name %> $query     │
@@ -78,14 +73,16 @@ musiqueos/
                           │
                           ▼
 ┌────────────────────────────────────────────────────────────┐
-│                   Supabase Postgres                          │
+│              Local PostgreSQL (Docker)                       │
 │                                                              │
-│  entities ←──── credits ────► works                         │
+│  musiqueos.entities ←── credits ──► works                  │
 │      │                                                       │
 │      └──── edges (source ↔ target, typed, weighted)         │
 │      │                                                       │
 │      ├──── entity_scores (quality, influence, centrality)   │
 │      └──── quality_signals (raw signal data)                │
+│                                                              │
+│  musicbrainz.* (raw MusicBrainz data for ETL)              │
 └────────────────────────────────────────────────────────────┘
 ```
 
@@ -96,9 +93,9 @@ musiqueos/
 | **Node size = quality/influence score, NOT streams** | Artistic impact > commercial popularity |
 | **edges.evidence jsonb** | Each edge stores proof: `[{work_id, role, source_url, note}]` |
 | **pg_trgm** for fuzzy search | Native Postgres, no external service needed |
-| **No auth (phase 1)** | Public demo mode, RLS with permissive read policies |
-| **Route Handlers, not Edge Functions** | Keep it simple, Next.js server components + route handlers suffice |
-| **Service key server-side only** | Anon key for browser, service key in route handlers only |
+| **No auth (phase 1)** | Public demo mode, local database |
+| **Route Handlers** | Keep it simple, Next.js route handlers + direct SQL via `pg` |
+| **Local PostgreSQL (Docker)** | MusicBrainz mirror + musiqueos schema in same DB |
 
 ## Graph Rendering
 

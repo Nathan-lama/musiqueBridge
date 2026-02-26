@@ -1,10 +1,7 @@
 /**
- * Supabase Database type definitions.
- * 
- * In production, generate these with:
- *   npx supabase gen types typescript --project-id YOUR_PROJECT_ID > lib/supabase/types.ts
- * 
- * For now, hand-maintained to match 001_initial_schema.sql.
+ * Database type definitions for the musiqueos schema.
+ *
+ * Hand-maintained to match the local PostgreSQL schema.
  */
 
 // ── Enum types matching Postgres enums ──────────────────────

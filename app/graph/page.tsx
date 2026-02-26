@@ -257,8 +257,8 @@ export default function GraphPage() {
   }, [graphData.nodes, pendingFocusId]);
   const [refreshing, setRefreshing] = useState(false);
   const [scoring, setScoring] = useState(false);
-  const [purging, setPurging] = useState(false);
-  const [confirmPurge, setConfirmPurge] = useState(false);
+
+
   const [actionMessage, setActionMessage] = useState<{
     text: string;
     type: "success" | "error";
@@ -306,47 +306,6 @@ export default function GraphPage() {
     }
   }, []);
 
-  /** Purge all data from the database */
-  const handlePurge = useCallback(async () => {
-    setPurging(true);
-    setActionMessage(null);
-    try {
-      const res = await fetch("/api/purge", {
-        method: "DELETE",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ keepCache: false }),
-      });
-      const data = await res.json();
-      if (data.ok) {
-        setActionMessage({
-          text: `Supprimé : ${data.totalDeleted} lignes`,
-          type: "success",
-        });
-        // Refresh graph to show empty state
-        setFilters((prev) => ({ ...prev }));
-        setSelectedNode(null);
-        setSelectedEdge(null);
-        setSelectedWorkId(null);
-      } else {
-        // Show which tables failed
-        const failedTables = data.tables
-          ? Object.entries(data.tables as Record<string, { ok: boolean; error?: string }>)
-              .filter(([, v]) => !v.ok)
-              .map(([t, v]) => `${t}: ${v.error ?? "?"}`)
-              .join(", ")
-          : "";
-        setActionMessage({
-          text: `Erreur : ${failedTables || data.error || "suppression échouée"}`,
-          type: "error",
-        });
-      }
-    } catch {
-      setActionMessage({ text: "Erreur réseau", type: "error" });
-    } finally {
-      setPurging(false);
-      setConfirmPurge(false);
-    }
-  }, []);
 
   const closePanel = useCallback(() => {
     setSelectedNode(null);
@@ -439,46 +398,12 @@ export default function GraphPage() {
                 {scoring ? "Calcul en cours…" : "Recalculer les scores"}
               </button>
 
-              {!confirmPurge ? (
-                <button
-                  type="button"
-                  onClick={() => setConfirmPurge(true)}
-                  disabled={purging}
-                  className="flex items-center justify-center gap-2 rounded-lg border border-zinc-700 bg-zinc-800/50 px-3 py-2 text-sm text-red-400 transition hover:border-red-800 hover:bg-red-950/30 disabled:opacity-50"
-                >
-                  🗑 Supprimer toutes les données
-                </button>
-              ) : (
-                <div className="flex flex-col gap-1.5 rounded-lg border border-red-900 bg-red-950/30 p-3">
-                  <p className="text-xs text-red-300">
-                    Supprimer toutes les entités, œuvres, crédits, arêtes et scores ?
-                  </p>
-                  <div className="flex gap-2">
-                    <button
-                      type="button"
-                      onClick={handlePurge}
-                      disabled={purging}
-                      className="flex-1 rounded bg-red-700 px-2 py-1.5 text-xs font-medium text-white transition hover:bg-red-600 disabled:opacity-50"
-                    >
-                      {purging ? "Suppression…" : "Confirmer"}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setConfirmPurge(false)}
-                      disabled={purging}
-                      className="flex-1 rounded bg-zinc-700 px-2 py-1.5 text-xs text-zinc-300 transition hover:bg-zinc-600 disabled:opacity-50"
-                    >
-                      Annuler
-                    </button>
-                  </div>
-                </div>
-              )}
+
 
               {actionMessage && (
                 <p
-                  className={`text-xs ${
-                    actionMessage.type === "success" ? "text-emerald-400" : "text-red-400"
-                  }`}
+                  className={`text-xs ${actionMessage.type === "success" ? "text-emerald-400" : "text-red-400"
+                    }`}
                 >
                   {actionMessage.text}
                 </p>
@@ -555,7 +480,7 @@ export default function GraphPage() {
               <div className="text-center">
                 <p className="text-lg">No data</p>
                 <p className="mt-1 text-sm">
-                  Connect Supabase and run the seed to see the graph.
+                  Aucune donnée. Importez des artistes via la recherche ci-dessus.
                 </p>
               </div>
             </div>
@@ -564,9 +489,8 @@ export default function GraphPage() {
 
         {/* ── Right panel ─────────────────────────────────── */}
         <aside
-          className={`shrink-0 border-l border-zinc-800 transition-all duration-200 ${
-            showRightPanel ? "w-96" : "w-0 overflow-hidden border-l-0"
-          }`}
+          className={`shrink-0 border-l border-zinc-800 transition-all duration-200 ${showRightPanel ? "w-96" : "w-0 overflow-hidden border-l-0"
+            }`}
         >
           {selectedWorkId ? (
             <WorkDetailPanel

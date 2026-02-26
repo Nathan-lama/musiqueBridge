@@ -3,7 +3,7 @@
 > Graphe interactif de collaborations musicales. Explore les liens entre artistes, producteurs et ingénieurs du son à travers leurs crédits réels — pas leurs streams.
 
 ![Next.js](https://img.shields.io/badge/Next.js-16.1-black?logo=next.js)
-![Supabase](https://img.shields.io/badge/Supabase-Postgres-3ECF8E?logo=supabase)
+![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16-4169E1?logo=postgresql)
 ![TypeScript](https://img.shields.io/badge/TypeScript-5-3178C6?logo=typescript)
 ![Tailwind](https://img.shields.io/badge/Tailwind-4-06B6D4?logo=tailwindcss)
 
@@ -32,7 +32,7 @@ Un producteur légendaire mais inconnu du grand public (ex: Mike Dean, Quincy Jo
 | **Framework** | Next.js 16 (App Router, Route Handlers) |
 | **UI** | React 19, Tailwind CSS 4, thème dark (zinc-950) |
 | **Graphe** | `react-force-graph-2d` (WebGL/Canvas, force-directed) |
-| **Base de données** | Supabase Postgres (RLS, `pg_trgm`, `pgcrypto`) |
+| **Base de données** | PostgreSQL 16 local (Docker, `pg_trgm`, `pgcrypto`) |
 | **Sources de données** | MusicBrainz API, Discogs API, Wikidata SPARQL |
 | **Typage** | TypeScript 5 strict, types DB maintenus à la main |
 | **Fonts** | Geist + Geist Mono (via `next/font`) |
@@ -44,7 +44,8 @@ Un producteur légendaire mais inconnu du grand public (ex: Mike Dean, Quincy Jo
 ### Prérequis
 
 - Node.js ≥ 18
-- Un projet [Supabase](https://supabase.com) (gratuit)
+- Docker (pour la base MusicBrainz locale)
+- Le container `musicbrainz-docker` lancé (`docker compose up -d`)
 
 ### Installation
 
@@ -56,21 +57,25 @@ npm install
 
 ### Configuration
 
-Copier `.env.local.example` → `.env` et renseigner :
+Le fichier `.env` contient les paramètres de connexion PostgreSQL :
 
 ```env
-SUPABASE_URL=https://xxx.supabase.co
-SUPABASE_ANON_KEY=eyJ...
-SUPABASE_SERVICE_ROLE_KEY=eyJ...     # recommandé (bypass RLS pour les écritures)
-DISCOGS_TOKEN=xxx                     # optionnel (augmente le rate limit Discogs)
+PG_HOST=localhost
+PG_PORT=5432
+PG_DATABASE=musicbrainz_db
+PG_USER=musicbrainz
+PG_PASSWORD=musicbrainz
 ```
 
 ### Base de données
 
-1. Aller dans l'éditeur SQL de Supabase
-2. Exécuter `supabase/migrations/001_initial_schema.sql` (tables, enums, index, RLS, vues)
-3. Exécuter `supabase/migrations/002_http_cache.sql` (cache HTTP)
-4. (Optionnel) Exécuter `supabase/seed.sql` pour des données de démo
+Le schéma `musiqueos` est créé automatiquement par le pipeline ETL dans la base MusicBrainz Docker.
+Pour importer des artistes, utilisez la recherche dans l'interface ou le script ETL :
+
+```bash
+npm run etl -- "Kanye West"
+npm run etl -- "Kanye West" --depth 1  # crawl les collaborateurs aussi
+```
 
 ### Lancer
 
@@ -112,11 +117,11 @@ app/
     └── score/                # Pipeline de scoring complet
 
 lib/
-├── supabase/                 # Clients Supabase (server + browser) + types DB
+├── db.ts                     # Connection pool PostgreSQL (pg)
 ├── graph/                    # Construction du graphe, scoring, Dijkstra
 ├── ingest/                   # Clients API (MB + Discogs), normalisation, pipeline
 ├── scoring/                  # Quality, Influence, PageRank, Wikidata
-└── types/                    # GraphNode, GraphEdge, FilterState
+└── types/                    # GraphNode, GraphEdge, FilterState, DB types
 ```
 
 ---
@@ -318,7 +323,7 @@ Détection automatique du profil producteur : type explicite `producer` OU >40% 
 | **Cache HTTP en DB** | 7 jours de TTL, évite le rate-limiting |
 | **Entropie de Shannon** | Proxy d'originalité basé sur la diversité des rôles/décennies/liens |
 | **`evidence` jsonb** | Preuves structurées par arête, pas de requête supplémentaire |
-| **Pas d'auth (phase 1)** | Mode démo public, RLS permissif en lecture |
+| **Pas d'auth (phase 1)** | Mode démo public, base locale |
 
 ---
 
